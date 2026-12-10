@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (QApplication, QHBoxLayout, QListWidget, QMainWindow
 from common import DATA, error, read_yaml, write_yaml
 from server_ui import ServerHome, ServerSettings, ServerDomain
 from client_ui import ClientHome, ClientSettings, ClientDomain
+from theme import STYLE
 
 
 class Window(QMainWindow):
@@ -26,13 +27,22 @@ class Window(QMainWindow):
         if mode == "server":
             self.settings.setdefault("updates_file", str(self.root / "updates.yaml"))
         self.setWindowTitle("ResSync " + ("Server" if mode == "server" else "Client"))
-        self.resize(1030, 720)
+        self.resize(1180, 760)
+        self.setMinimumSize(850, 600)
         self.tabs = QListWidget()
-        self.tabs.setFixedWidth(190)
+        self.tabs.setObjectName("nav")
         self.pages = QStackedWidget()
+        sidebar=QWidget();sidebar.setObjectName("sidebar");sidebar.setFixedWidth(250)
+        from PyQt6.QtWidgets import QVBoxLayout, QLabel
+        nav=QVBoxLayout(sidebar);nav.setContentsMargins(18,25,18,18);nav.setSpacing(3)
+        brand=QLabel("ResSync");brand.setObjectName("brand");nav.addWidget(brand)
+        sub=QLabel("SERVER  ·  文件同步" if mode=="server" else "CLIENT  ·  文件同步");sub.setObjectName("brandSub");nav.addWidget(sub)
+        caption=QLabel("工作空间");caption.setObjectName("navCaption");nav.addSpacing(22);nav.addWidget(caption);nav.addWidget(self.tabs,1)
         box = QWidget()
+        box.setObjectName("workspace")
         layout = QHBoxLayout(box)
-        layout.addWidget(self.tabs)
+        layout.setContentsMargins(0,0,0,0);layout.setSpacing(0)
+        layout.addWidget(sidebar)
         layout.addWidget(self.pages, 1)
         self.setCentralWidget(box)
         self.tabs.currentRowChanged.connect(self.pages.setCurrentIndex)
@@ -62,15 +72,16 @@ class Window(QMainWindow):
             page.deleteLater()
         self.home = ServerHome(self) if self.mode == "server" else ClientHome(self)
         self.add_page("主界面", self.home)
+        self.settings_page = ServerSettings(self) if self.mode == "server" else ClientSettings(self)
+        self.add_page("设置", self.settings_page)
         for domain in self.domains.get("domains", []):
             page = ServerDomain(self, domain) if self.mode == "server" else ClientDomain(self, domain)
             self.add_page(domain.get("name", domain["id"]), page)
-        self.settings_page = ServerSettings(self) if self.mode == "server" else ClientSettings(self)
-        self.add_page("设置", self.settings_page)
         self.tabs.blockSignals(False)
         self.tabs.setCurrentRow(min(select, self.tabs.count() - 1))
 
     def add_page(self, title, page):
+        if page.layout(): page.layout().setContentsMargins(28, 24, 28, 24)
         self.tabs.addItem(title)
         self.pages.addWidget(page)
 
@@ -101,6 +112,8 @@ def main():
         print("usage: python ui/main.py server|client")
         return 2
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
     try:
         window = Window(sys.argv[1])
         window.show()

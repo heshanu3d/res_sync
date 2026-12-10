@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"crypto/tls"
+	"github.com/heshanu3d/res_sync/internal/activity"
 	"github.com/heshanu3d/res_sync/internal/bridge"
 	"github.com/heshanu3d/res_sync/internal/config"
 	"github.com/heshanu3d/res_sync/internal/model"
@@ -118,6 +120,9 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 		return nil, err
 	}
 	r.Header.Set("Authorization", "Bearer "+c.cfg.Secret)
+	if hostname, e := os.Hostname(); e == nil {
+		r.Header.Set("X-ResSync-Client", base64.RawURLEncoding.EncodeToString([]byte(hostname)))
+	}
 	for k, v := range headers {
 		r.Header.Set(k, v)
 	}
@@ -136,7 +141,14 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 	return res, nil
 }
 func (c *Client) Domains(ctx context.Context) (model.Domains, error) {
-	res, err := c.request(ctx, "GET", "/api/domains", nil, nil, nil)
+	return c.domains(ctx, false)
+}
+func (c *Client) domains(ctx context.Context, internal bool) (model.Domains, error) {
+	headers := map[string]string{}
+	if internal {
+		headers["X-ResSync-Request"] = "internal"
+	}
+	res, err := c.request(ctx, "GET", "/api/domains", nil, nil, headers)
 	if err != nil {
 		return model.Domains{}, err
 	}
@@ -144,6 +156,18 @@ func (c *Client) Domains(ctx context.Context) (model.Domains, error) {
 	var d model.Domains
 	err = json.NewDecoder(res.Body).Decode(&d)
 	return d, err
+}
+func (c *Client) activity(event activity.Event) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	b, err := json.Marshal(event)
+	if err != nil {
+		return
+	}
+	res, err := c.request(ctx, "POST", "/api/activity", nil, bytes.NewReader(b), nil)
+	if err == nil {
+		res.Body.Close()
+	}
 }
 func (c *Client) manifest(ctx context.Context, id string, missing, metadata bool) (syncer.Manifest, error) {
 	q := url.Values{"domain": {id}}
@@ -162,12 +186,12 @@ func (c *Client) manifest(ctx context.Context, id string, missing, metadata bool
 	err = json.NewDecoder(res.Body).Decode(&m)
 	return m, err
 }
-func (c *Client) Sync(ctx context.Context, domainID, direction string, report Reporter) error {
+func (c *Client) Sync(ctx context.Context, domainID, direction string, report Reporter) (result error) {
 	if direction != "download" && direction != "upload" {
 		return fmt.Errorf("invalid direction")
 	}
 	report(Event{Phase: "scan", Message: "正在获取域配置"})
-	ds, err := c.Domains(ctx)
+	ds, err := c.domains(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -175,6 +199,18 @@ func (c *Client) Sync(ctx context.Context, domainID, direction string, report Re
 	if err != nil {
 		return err
 	}
+	c.activity(activity.Event{Action: direction, Status: "start", Domain: domain.ID})
+	var completedFiles int
+	var transferredBytes int64
+	defer func() {
+		status := "done"
+		message := ""
+		if result != nil {
+			status = "error"
+			message = result.Error()
+		}
+		c.activity(activity.Event{Action: direction, Status: status, Domain: domain.ID, Message: message, Files: completedFiles, Bytes: transferredBytes})
+	}()
 	if len(domain.Items) == 0 {
 		return fmt.Errorf("domain has no items")
 	}
@@ -366,6 +402,8 @@ func (c *Client) Sync(ctx context.Context, domainID, direction string, report Re
 			}
 			res.Body.Close()
 		}
+		completedFiles++
+		transferredBytes = done
 	}
 	report(Event{Phase: "done", Message: "同步完成", Bytes: done, TotalBytes: plan.TotalBytes, Files: len(plan.Files), TotalFiles: len(plan.Files), Skipped: skipped})
 	return nil

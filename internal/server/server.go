@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/heshanu3d/res_sync/internal/activity"
 	"github.com/heshanu3d/res_sync/internal/config"
 	"github.com/heshanu3d/res_sync/internal/model"
 	"github.com/heshanu3d/res_sync/internal/security"
@@ -43,7 +45,31 @@ func Run(cfg config.Server) error {
 	return s.ListenAndServeTLS(cfg.CertFile, cfg.KeyFile)
 }
 
-type handler struct{ cfg config.Server }
+type handler struct {
+	cfg  config.Server
+	emit func(activity.Event)
+}
+
+func (h *handler) log(r *http.Request, event activity.Event) {
+	event.Time = time.Now().Format("2006-01-02 15:04:05")
+	event.Address = r.RemoteAddr
+	if b, e := base64.RawURLEncoding.DecodeString(r.Header.Get("X-ResSync-Client")); e == nil && len(b) <= 128 {
+		event.Client = strings.Map(func(r rune) rune {
+			if r < ' ' || r == 127 {
+				return -1
+			}
+			return r
+		}, string(b))
+	}
+	if h.emit != nil {
+		h.emit(event)
+		return
+	}
+	b, err := json.Marshal(event)
+	if err == nil {
+		fmt.Printf("RESSYNC_EVENT %s\n", b)
+	}
+}
 
 func respond(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -110,6 +136,36 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		respond(w, 200, visible)
+		if r.Header.Get("X-ResSync-Request") != "internal" {
+			h.log(r, activity.Event{Action: "config", Status: "done"})
+		}
+		return
+	}
+	if r.URL.Path == "/api/activity" && r.Method == http.MethodPost {
+		var event activity.Event
+		if err = json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&event); err != nil {
+			fail(w, 400, fmt.Errorf("invalid activity"))
+			return
+		}
+		if (event.Action != "download" && event.Action != "upload") || (event.Status != "start" && event.Status != "done" && event.Status != "error") {
+			fail(w, 400, fmt.Errorf("invalid activity"))
+			return
+		}
+		for _, d := range ds.Domains {
+			if d.ID == event.Domain {
+				event.Domain = d.Name
+				break
+			}
+		}
+		if len(event.Message) > 512 {
+			event.Message = event.Message[:512]
+		}
+		event.Client = ""
+		event.Address = ""
+		event.Time = ""
+		event.File = ""
+		h.log(r, event)
+		respond(w, 200, map[string]string{"status": "ok"})
 		return
 	}
 	d, err := ds.Find(r.URL.Query().Get("domain"))
@@ -188,7 +244,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
-		_, _ = io.Copy(w, f)
+		n, copyErr := io.Copy(w, f)
+		status := "done"
+		if copyErr != nil {
+			status = "error"
+		}
+		h.log(r, activity.Event{Action: "send_file", Status: status, Domain: d.Name, File: item.Name + "/" + r.URL.Query().Get("path"), Bytes: n})
 	case r.URL.Path == "/api/file" && r.Method == http.MethodPut:
 		size, err := strconv.ParseInt(r.Header.Get("X-File-Size"), 10, 64)
 		if err != nil || size < 0 {
@@ -201,9 +262,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err = syncer.Receive(r.Context(), p, io.LimitReader(r.Body, size+1), r.Header.Get("X-File-Sha256"), size, mtime, nil); err != nil {
+			h.log(r, activity.Event{Action: "receive_file", Status: "error", Domain: d.Name, File: item.Name + "/" + r.URL.Query().Get("path")})
 			fail(w, 500, domainError(err, d.Items))
 			return
 		}
+		h.log(r, activity.Event{Action: "receive_file", Status: "done", Domain: d.Name, File: item.Name + "/" + r.URL.Query().Get("path"), Bytes: size})
 		respond(w, 200, map[string]string{"status": "ok"})
 	case r.URL.Path == "/api/mkdir" && r.Method == http.MethodPost:
 		if item.Type != "directory" {

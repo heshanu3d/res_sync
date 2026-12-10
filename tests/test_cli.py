@@ -33,7 +33,7 @@ class CLITest(unittest.TestCase):
             write(updates,{"core":{"version":"2.0.0","path":str(package),"size":package.stat().st_size,"sha256":package_hash}})
             sc=root/"server.yaml";write(sc,{"listen":"127.0.0.1","port":port,"secret":"example-secret","domains_file":str(domains),"cert_file":str(cert),"key_file":str(key),"updates_file":str(updates)})
             cc=root/"client.yaml";write(cc,{"address":f"127.0.0.1:{port}","secret":"example-secret","fingerprint":pin,"mappings":{"domain":{"item":str(client)}}})
-            proc=subprocess.Popen([str(CORE),"server","--config",str(sc)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            proc=subprocess.Popen([str(CORE),"server","--config",str(sc)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
             try:
                 for _ in range(50):
                     try:
@@ -58,8 +58,18 @@ class CLITest(unittest.TestCase):
                 (client/"save.dat").write_bytes(b"new-client-save")
                 run("sync","--config",str(cc),"--domain","domain","--direction","upload")
                 self.assertEqual((server/"save.dat").read_bytes(),b"new-client-save")
+                bad=root/"bad-client.yaml";write(bad,{"address":f"127.0.0.1:{port}","secret":"example-secret","fingerprint":pin,"mappings":{"domain":{"item":str(root/"missing")}}})
+                failed=subprocess.run([str(CORE),"sync","--config",str(bad),"--domain","domain","--direction","upload"],capture_output=True,text=True,encoding="utf-8",timeout=30)
+                self.assertNotEqual(failed.returncode,0)
             finally:
                 proc.terminate();proc.wait(timeout=10)
+            logs=proc.stdout.read().decode("utf-8","replace")
+            proc.stdout.close()
+            events=[json.loads(line.removeprefix("RESSYNC_EVENT ")) for line in logs.splitlines() if line.startswith("RESSYNC_EVENT ")]
+            operations={(e["action"],e["status"]) for e in events}
+            for expected in (("config","done"),("download","start"),("download","done"),("send_file","done"),("upload","start"),("upload","done"),("upload","error"),("receive_file","done")):
+                self.assertIn(expected,operations)
+            self.assertNotIn("example-secret",logs)
 
 
 if __name__ == "__main__":unittest.main()

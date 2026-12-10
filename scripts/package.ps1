@@ -16,4 +16,5 @@ $managed = @('requirements.txt', 'CLIENT-DEPENDENCIES.md', 'start-client.cmd') +
 Copy-Item build/ressync-core.exe -Destination (Join-Path $app 'bin')
 Compress-Archive -Path (Join-Path $app '*') -DestinationPath build/client-windows-x64.zip -Force
 Compress-Archive -Path (Join-Path $ui '*') -DestinationPath build/ui-update.zip -Force
+Copy-Item versions.yaml -Destination build/package-versions.yaml -Force
 Write-Host 'Artifacts: build/client-windows-x64.zip, build/ui-update.zip, build/ressync-core.exe, build/ressync-bridge-linux-amd64'

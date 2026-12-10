@@ -4,10 +4,10 @@ import os
 from pathlib import Path
 
 from PyQt6.QtCore import QProcess, QTimer
-from PyQt6.QtWidgets import (QApplication, QComboBox, QFormLayout, QHBoxLayout, QLabel,
+from PyQt6.QtWidgets import (QApplication, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
     QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
-from common import Process, choose_path, error, overlap
+from common import ROOT, Process, choose_path, error, overlap, read_yaml
 from server_ui import button
 from update_ui import UpdateCheck
 
@@ -24,9 +24,15 @@ class ClientHome(QWidget):
         self.status = QLabel("等待同步域配置")
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("<h2>Client 主界面</h2>"))
-        layout.addWidget(self.status)
-        layout.addWidget(button("同步域配置", self.fetch))
-        layout.addWidget(button("检查 client 更新", self.updates.check))
+        subtitle=QLabel("管理域配置和客户端版本");subtitle.setObjectName("subtitle");layout.addWidget(subtitle)
+        domains=QGroupBox("域配置");domains_layout=QVBoxLayout(domains)
+        description=QLabel("启动时会自动同步 server 定义的域，也可以随时手动刷新。")
+        description.setObjectName("subtitle");description.setWordWrap(True);domains_layout.addWidget(description);domains_layout.addWidget(self.status)
+        row=QHBoxLayout();row.addWidget(button("同步域配置",self.fetch));row.addStretch();domains_layout.addLayout(row);layout.addWidget(domains)
+        update=QGroupBox("客户端更新");update_layout=QVBoxLayout(update)
+        versions=read_yaml(ROOT/"versions.yaml",{})
+        detail=QLabel(f"通信核心 {versions.get('core','未知')}  ·  界面 {versions.get('ui','未知')}");detail.setObjectName("subtitle");update_layout.addWidget(detail)
+        row=QHBoxLayout();row.addWidget(button("检查 client 更新",self.updates.check));row.addStretch();update_layout.addLayout(row);layout.addWidget(update)
         layout.addStretch()
 
     def fetch(self):
@@ -74,14 +80,19 @@ class ClientSettings(QWidget):
         self.bridge_fp = QLineEdit(s.get("bridge_fingerprint", ""))
         self.proc=Process(self);self.proc.message.connect(self.test_message);self.proc.finished.connect(self.test_finished)
         self.test_error=""
-        form = QFormLayout()
+        basic=QGroupBox("连接和身份验证");form=QFormLayout(basic)
         form.addRow("连接方式", self.mode); form.addRow("server / 云端访问地址", self.address)
         form.addRow("同步共享密钥", self.secret); form.addRow("", button("显示／隐藏共享密钥", lambda: self.toggle(self.secret)))
         form.addRow("server 证书指纹", self.fp)
-        form.addRow("桥接密钥", self.bridge_secret); form.addRow("", button("显示／隐藏桥接密钥", lambda: self.toggle(self.bridge_secret)))
-        form.addRow("桥接证书指纹", self.bridge_fp)
-        layout = QVBoxLayout(self); layout.addWidget(QLabel("<h2>Client 设置</h2>")); layout.addLayout(form)
+        self.bridge_group=QGroupBox("独立桥接验证");bridge_form=QFormLayout(self.bridge_group)
+        bridge_form.addRow("桥接密钥", self.bridge_secret); bridge_form.addRow("", button("显示／隐藏桥接密钥", lambda: self.toggle(self.bridge_secret)))
+        bridge_form.addRow("桥接证书指纹", self.bridge_fp)
+        layout = QVBoxLayout(self); layout.addWidget(QLabel("<h2>Client 设置</h2>"))
+        subtitle=QLabel("配置连接地址和证书指纹");subtitle.setObjectName("subtitle");layout.addWidget(subtitle);layout.addWidget(basic);layout.addWidget(self.bridge_group)
         row=QHBoxLayout();row.addWidget(button("保存设置", self.save));row.addWidget(button("测试连接", self.test));layout.addLayout(row);layout.addStretch()
+        self.mode.currentIndexChanged.connect(self.update_mode);self.update_mode()
+
+    def update_mode(self):self.bridge_group.setVisible(self.mode.currentData()=="bridge")
 
     @staticmethod
     def toggle(field):
