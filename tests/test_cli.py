@@ -50,8 +50,18 @@ class CLITest(unittest.TestCase):
                 self.assertEqual(update["core"]["sha256"],package_hash)
                 self.assertNotIn(str(package),json.dumps(update))
                 downloaded=root/"downloaded.bin"
-                run("download-update","--config",str(cc),"--component","core","--output",str(downloaded),"--expected-sha256",package_hash)
+                progress=[json.loads(line) for line in run("download-update","--config",str(cc),"--component","core","--output",str(downloaded),"--expected-sha256",package_hash).splitlines()]
+                self.assertTrue(any(e.get("phase")=="transfer" and e.get("bytes")==len(package.read_bytes()) for e in progress))
+                self.assertEqual(progress[-1]["phase"],"done")
                 self.assertEqual(downloaded.read_bytes(),package.read_bytes())
+                failed_package=root/"failed-update.bin"
+                failed=subprocess.run([str(CORE),"download-update","--config",str(cc),"--component","core","--output",str(failed_package),"--expected-sha256","0"*64],capture_output=True,text=True,encoding="utf-8",timeout=30)
+                self.assertNotEqual(failed.returncode,0)
+                self.assertFalse(failed_package.exists())
+                write(updates,{"core":{"version":"2.0.0","path":str(package),"size":package.stat().st_size,"sha256":"0"*64}})
+                failed=subprocess.run([str(CORE),"download-update","--config",str(cc),"--component","core","--output",str(failed_package),"--expected-sha256","0"*64],capture_output=True,text=True,encoding="utf-8",timeout=30)
+                self.assertNotEqual(failed.returncode,0)
+                self.assertFalse(failed_package.exists())
                 run("sync","--config",str(cc),"--domain","domain","--direction","download")
                 self.assertEqual((client/"save.dat").read_bytes(),b"server-content")
                 self.assertEqual((client/"extra.dat").read_bytes(),b"keep")
@@ -70,6 +80,11 @@ class CLITest(unittest.TestCase):
             for expected in (("config","done"),("download","start"),("download","done"),("send_file","done"),("upload","start"),("upload","done"),("upload","error"),("receive_file","done")):
                 self.assertIn(expected,operations)
             self.assertNotIn("example-secret",logs)
+            update_events=[e for e in events if e["action"]=="update_file"]
+            self.assertEqual([e["status"] for e in update_events],["start","done","start","done"])
+            self.assertTrue(all(e["component"]=="core" and e["version"]=="2.0.0" for e in update_events))
+            self.assertEqual(update_events[-1]["bytes"],len(package.read_bytes()))
+            self.assertNotIn(str(package),logs)
 
 
 if __name__ == "__main__":unittest.main()

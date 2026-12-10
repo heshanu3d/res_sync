@@ -18,7 +18,7 @@ class UpdaterTest(unittest.TestCase):
         (root/"ui"/"obsolete.py").write_text("obsolete",encoding="utf-8")
         (root/"managed-ui.json").write_text(json.dumps(["ui/main.py","ui/obsolete.py"]),encoding="utf-8")
         stage.mkdir();(stage/"core.exe").write_bytes(b"new-core")
-        plan={"pid":4294967294,"root":str(root),"stage":str(stage),"python":sys.executable,"versions":{"core":"2.0","ui":"2.0"}}
+        plan={"pid":4294967294,"root":str(root),"stage":str(stage),"python":sys.executable,"versions":{"core":"2.0","ui":"2.0"},"result":str(root.parent/"config"/"update-result.txt")}
         path=stage/"plan.json";path.write_text(json.dumps(plan),encoding="utf-8");return path
 
     def test_success_and_rollback_on_unsafe_archive(self):
@@ -33,7 +33,7 @@ class UpdaterTest(unittest.TestCase):
                 result=subprocess.run([sys.executable,str(ROOT/"ui"/"updater.py"),str(plan)],capture_output=True,text=True,timeout=30)
                 self.assertEqual(result.returncode,0,result.stderr)
                 self.assertEqual((root/"bin"/"ressync-core.exe").read_bytes(),b"new-core" if valid else b"old-core")
-                outcome=(base/"update-result.txt").read_text(encoding="utf-8")
+                outcome=(base/"config"/"update-result.txt").read_text(encoding="utf-8")
                 self.assertIn("更新完成" if valid else "更新失败",outcome)
                 self.assertFalse((base/"escape.py").exists())
                 self.assertEqual((root/"ui"/"obsolete.py").exists(),not valid)
@@ -43,6 +43,28 @@ class UpdaterTest(unittest.TestCase):
                     time.sleep(.05)
                 self.assertTrue(marker.exists(),"client did not restart")
                 time.sleep(.2)
+
+    def test_ui_only_updates_running_downloads_directory(self):
+        with tempfile.TemporaryDirectory(prefix="ressync-updater-") as tmp:
+            base=Path(tmp);root=base/"Downloads"/"client";stage=base/"temporary"/"stage";stage.parent.mkdir()
+            plan=self.make_plan(root,stage)
+            data=json.loads(plan.read_text(encoding="utf-8"));data["versions"]={"core":"1.0","ui":"2.0"};data["result"]=str(base/"config"/"update-result.txt");plan.write_text(json.dumps(data),encoding="utf-8")
+            (stage/"core.exe").unlink()
+            with zipfile.ZipFile(stage/"ui.zip","w") as z:
+                z.writestr("ui/main.py","from pathlib import Path\nPath('restarted.txt').write_text('new')\n")
+                z.writestr("requirements.txt","")
+            result=subprocess.run([sys.executable,str(ROOT/"ui"/"updater.py"),str(plan)],capture_output=True,text=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual((root/"bin"/"ressync-core.exe").read_bytes(),b"old-core")
+            self.assertIn('core: "1.0"',(root/"versions.yaml").read_text(encoding="utf-8"))
+            self.assertIn("更新完成",(base/"config"/"update-result.txt").read_text(encoding="utf-8"))
+            self.assertFalse(stage.exists())
+            marker=root/"restarted.txt"
+            for _ in range(100):
+                if marker.exists():break
+                time.sleep(.05)
+            self.assertTrue(marker.exists())
+            time.sleep(.2)
 
 
 if __name__=="__main__":unittest.main()

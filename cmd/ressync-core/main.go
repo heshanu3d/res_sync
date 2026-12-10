@@ -91,7 +91,19 @@ func run() error {
 			if *output == "" {
 				return fmt.Errorf("output is required")
 			}
-			return c.DownloadUpdate(context.Background(), *component, *output, *expected)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				s := bufio.NewScanner(os.Stdin)
+				for s.Scan() {
+					if s.Text() == "cancel" {
+						cancel()
+						return
+					}
+				}
+			}()
+			enc := json.NewEncoder(os.Stdout)
+			return c.DownloadUpdate(ctx, *component, *output, *expected, func(e client.Event) { _ = enc.Encode(e) })
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()

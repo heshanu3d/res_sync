@@ -42,7 +42,7 @@ func (c *Client) Updates(ctx context.Context) (update.Manifest, error) {
 	err = json.NewDecoder(res.Body).Decode(&m)
 	return m, err
 }
-func (c *Client) DownloadUpdate(ctx context.Context, component, output, expected string) error {
+func (c *Client) DownloadUpdate(ctx context.Context, component, output, expected string, report Reporter) error {
 	m, err := c.Updates(ctx)
 	if err != nil {
 		return err
@@ -59,7 +59,16 @@ func (c *Client) DownloadUpdate(ctx context.Context, component, output, expected
 		return err
 	}
 	defer res.Body.Close()
-	return syncer.Receive(ctx, output, res.Body, p.SHA256, p.Size, time.Now().UnixNano(), nil)
+	var done int64
+	report(Event{Phase: "transfer", Current: component, TotalBytes: p.Size})
+	err = syncer.Receive(ctx, output, res.Body, p.SHA256, p.Size, time.Now().UnixNano(), func(n int64) {
+		done += n
+		report(Event{Phase: "transfer", Current: component, Bytes: done, TotalBytes: p.Size})
+	})
+	if err == nil {
+		report(Event{Phase: "done", Current: component, Bytes: done, TotalBytes: p.Size})
+	}
+	return err
 }
 
 type Event struct {

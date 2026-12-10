@@ -35,12 +35,15 @@ def read_server_log(window):
         if text.startswith("RESSYNC_EVENT "):
             try:
                 event=json.loads(text[len("RESSYNC_EVENT "):])
-                action={"config":"同步域配置", "download":"同步域资源", "upload":"上传域资源", "send_file":"发送文件", "receive_file":"接收文件"}.get(event.get("action"),event.get("action","活动"))
+                action={"config":"同步域配置", "download":"同步域资源", "upload":"上传域资源", "send_file":"发送文件", "receive_file":"接收文件", "update_file":"发送客户端更新包"}.get(event.get("action"),event.get("action","活动"))
                 status={"start":"开始", "done":"完成", "error":"失败"}.get(event.get("status"),event.get("status",""))
                 client=event.get("client") or event.get("address") or "客户端"
                 parts=[f"[{event.get('time','')}]",client,action,status]
                 if event.get("domain"):parts.append("域："+event["domain"])
                 if event.get("file"):parts.append(event["file"])
+                if event.get("component"):parts.append({"core":"通信核心", "ui":"界面"}.get(event["component"],event["component"]))
+                if event.get("version"):parts.append("版本："+event["version"])
+                if event.get("action")=="update_file" and event.get("status")!="start":parts.append(f"已发送 {event.get('bytes',0)} 字节")
                 if event.get("status")=="done" and event.get("action") in ("download","upload"):
                     parts.append(f"{event.get('files',0)} 个文件 / {event.get('bytes',0)} 字节")
                 if event.get("message"):parts.append(event["message"])

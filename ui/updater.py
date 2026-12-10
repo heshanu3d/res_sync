@@ -31,7 +31,7 @@ def wait_for_exit(pid):
 
 def main(plan_path):
     plan=json.loads(Path(plan_path).read_text(encoding="utf-8"));root=Path(plan["root"]).resolve();stage=Path(plan["stage"]).resolve();backup=stage/"backup";backup.mkdir(exist_ok=True)
-    wait_for_exit(plan["pid"])
+    result=Path(plan.get("result",stage.parent/"update-result.txt"));result.parent.mkdir(parents=True,exist_ok=True)
     changes=[]
     def install(rel,source):
         target=root/rel;target.parent.mkdir(parents=True,exist_ok=True);old=backup/rel
@@ -40,6 +40,7 @@ def main(plan_path):
         changes.append((target,old,existed))
         temp=target.with_name(target.name+".ressync-new");shutil.copy2(source,temp);os.replace(temp,target)
     try:
+        wait_for_exit(plan["pid"])
         core=stage/"core.exe"
         if core.exists():install(Path("bin")/"ressync-core.exe",core)
         archive=stage/"ui.zip"
@@ -65,14 +66,21 @@ def main(plan_path):
                     old=backup/Path(*p.parts);old.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(target,old);changes.append((target,old,True));target.unlink()
             managed=stage/"managed-ui.json";managed.write_text(json.dumps(new_managed,ensure_ascii=False),encoding="utf-8");install(Path("managed-ui.json"),managed)
         versions=stage/"versions.yaml";versions.write_text("core: "+json.dumps(plan["versions"]["core"])+"\nui: "+json.dumps(plan["versions"]["ui"])+"\n",encoding="utf-8");install(Path("versions.yaml"),versions)
-        (stage.parent/"update-result.txt").write_text("client 更新完成。",encoding="utf-8")
+        result.write_text("client 更新完成。",encoding="utf-8")
+        shutil.rmtree(stage,ignore_errors=True)
     except Exception as exc:
+        restore_errors=[]
         for target,old,existed in reversed(changes):
             try:
                 if existed:shutil.copy2(old,target)
                 else:target.unlink(missing_ok=True)
-            except OSError:pass
-        (stage.parent/"update-result.txt").write_text("client 更新失败，已尝试恢复："+str(exc),encoding="utf-8")
+            except OSError as restore_error:restore_errors.append(str(restore_error))
+        message="client 更新失败："+str(exc)
+        if restore_errors:message+="；部分文件恢复失败，备份保存在："+str(backup)+"；"+"；".join(restore_errors)
+        else:
+            message+="；原程序已恢复。"
+            shutil.rmtree(stage,ignore_errors=True)
+        result.write_text(message,encoding="utf-8")
     subprocess.Popen([plan["python"],str(root/"ui"/"main.py"),"client"],cwd=str(root),creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
 
 

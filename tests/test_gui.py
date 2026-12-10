@@ -10,6 +10,74 @@ ROOT=Path(__file__).resolve().parent.parent
 
 @unittest.skipUnless((ROOT/"build"/"ressync-core.exe").exists(),"run scripts/build.ps1 first")
 class GuiIntegrationTest(unittest.TestCase):
+    def test_ui_only_update_download_and_progress(self):
+        script=r'''
+import hashlib,json,os,socket,subprocess,sys,tempfile,time,zipfile
+from pathlib import Path
+from unittest.mock import patch
+import yaml
+sys.path.insert(0,"ui")
+from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import QApplication,QLabel,QProgressBar,QStackedWidget,QWidget,QMessageBox
+from update_ui import UpdateCheck
+import update_ui
+from common import certificate
+base=Path(os.environ["LOCALAPPDATA"]);appdir=base/"Downloads"/"client";(appdir/"ui").mkdir(parents=True);(appdir/"bin").mkdir()
+(appdir/"ui"/"updater.py").write_text("# helper",encoding="utf-8")
+(appdir/"bin"/"ressync-core.exe").write_bytes(b"old-core")
+(appdir/"versions.yaml").write_text("core: 1.0.0\nui: 1.0.0\n",encoding="utf-8")
+archive=base/"ui.zip"
+with zipfile.ZipFile(archive,"w") as z:
+ z.writestr("ui/main.py","# updated")
+ z.writestr("requirements.txt","")
+sha=hashlib.sha256(archive.read_bytes()).hexdigest()
+def write(path,value):path.write_text(yaml.safe_dump(value),encoding="utf-8")
+domains=base/"domains.yaml";write(domains,{"domains":[]})
+updates=base/"updates.yaml";write(updates,{"core":{"version":"1.0.0","path":str(base/"unused-core"),"sha256":"0"*64,"size":5},"ui":{"version":"2.0.0","path":str(archive),"sha256":sha,"size":archive.stat().st_size}})
+cert=base/"cert.pem";key=base/"key.pem";pin=certificate(cert,key)
+sock=socket.socket();sock.bind(("127.0.0.1",0));port=sock.getsockname()[1];sock.close()
+sc=base/"server.yaml";write(sc,{"listen":"127.0.0.1","port":port,"secret":"test-secret","domains_file":str(domains),"cert_file":str(cert),"key_file":str(key),"updates_file":str(updates)})
+cc=base/"client.yaml";write(cc,{"address":"127.0.0.1:"+str(port),"secret":"test-secret","fingerprint":pin})
+core=Path(os.environ["RES_SYNC_CORE"])
+server=subprocess.Popen([str(core),"server","--config",str(sc)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+try:
+ for _ in range(100):
+  try:
+   with socket.create_connection(("127.0.0.1",port),timeout=.1):break
+  except OSError:time.sleep(.05)
+ else:raise RuntimeError("server did not start")
+ app=QApplication([])
+ class Home(QWidget):pass
+ class Window:pass
+ home=Home();home.window=Window();home.window.settings={"address":"127.0.0.1"};home.window.settings_path=cc;home.window.pages=QStackedWidget()
+ home.proc=type("Idle",(),{"running":lambda self:False})()
+ home.update_status=QLabel();home.update_progress=QProgressBar()
+ update_ui.ROOT=appdir;update_ui.DATA=base/"config"/"ResSync"
+ controller=UpdateCheck(home);events=[];controller.proc.message.connect(lambda e:events.append(e))
+ captured={}
+ def start_helper(args,**kwargs):captured.update(json.loads(Path(args[-1]).read_text(encoding="utf-8")))
+ with patch.object(QMessageBox,"question",return_value=QMessageBox.StandardButton.Yes),patch.object(update_ui.subprocess,"Popen",side_effect=start_helper):
+  controller.check();QTimer.singleShot(15000,app.quit);app.exec()
+ assert captured,(home.update_status.text(),controller.failure,events,logs if 'logs' in locals() else '')
+ assert Path(captured["root"])==appdir
+ assert captured["versions"]=={"core":"1.0.0","ui":"2.0.0"},captured
+ assert Path(captured["result"])==base/"config"/"ResSync"/"client"/"update-result.txt"
+ stage=Path(captured["stage"])
+ assert (stage/"ui.zip").exists() and not (stage/"core.exe").exists()
+ assert home.update_progress.value()==100 and any(e.get("phase")=="transfer" and e.get("bytes",0)>0 for e in events)
+ assert (appdir/"bin"/"ressync-core.exe").read_bytes()==b"old-core"
+ import shutil;shutil.rmtree(stage)
+finally:
+ server.terminate();server.wait(timeout=10)
+ logs=server.stdout.read().decode("utf-8","replace");server.stdout.close()
+assert '"action":"update_file"' in logs and '"component":"ui"' in logs and '"component":"core"' not in logs,logs
+print("GUI UI-only update passed")
+'''
+        with tempfile.TemporaryDirectory(prefix="ressync-gui-update-") as tmp:
+            env=dict(os.environ,QT_QPA_PLATFORM="offscreen",LOCALAPPDATA=tmp,RES_SYNC_CORE=str(ROOT/"build"/"ressync-core.exe"))
+            result=subprocess.run([sys.executable,"-c",script],cwd=ROOT,env=env,capture_output=True,text=True,timeout=25)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
     def test_windows_gui_configuration_and_sync(self):
         script=r'''
 import os,socket,sys

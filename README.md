@@ -19,7 +19,7 @@ python -m pip install -r requirements.txt
 - `ui-update.zip`：仅含 UI 源码、启动脚本和依赖说明的更新包。
 - `ressync-bridge-linux-amd64`：Linux x64 桥接程序。
 
-在 client 电脑上准备 Python 和依赖，将 `client-windows-x64.zip` 解压到 `%LOCALAPPDATA%\ResSync\client\app`，然后运行 `start-client.cmd`。更新功能也以这个位置作为 client 安装目录。具体依赖见 `CLIENT-DEPENDENCIES.md`。
+在 client 电脑上准备 Python 和依赖，将 `client-windows-x64.zip` 解压到有写入权限的目录（例如下载目录下的独立文件夹），然后运行该目录中的 `start-client.cmd`。在线更新会更新当前运行的 client 所在目录；配置和密钥存放在 `%LOCALAPPDATA%\ResSync\client`。具体依赖见 `CLIENT-DEPENDENCIES.md`。
 
 ## 配置同步
 
@@ -29,7 +29,7 @@ python -m pip install -r requirements.txt
 
 client 每次启动尝试获取域配置；失败时继续显示上次的配置。域和项目内部 ID 不因改名改变。server 本地路径不在域配置接口中传给 client。
 
-server 主界面显示客户端的域配置同步、文件发送和接收、资源同步／上传开始及完成或失败日志。完整的同步开始和结果日志需要客户端使用 0.2.0 或更高版本；日志只在当前 server 会话中显示。
+server 主界面显示客户端的域配置同步、文件发送和接收、资源同步／上传及更新包发送的开始和结果日志。更新包的发送完成表示服务器已发送数据，并不表示客户端已安装成功。日志只在当前 server 会话中显示。
 
 每次操作先扫描并比较所有项目，再逐个传输差异文件。相同大小的文件通过 SHA-256 比较内容；接收时再次校验，并在完整接收后替换目标。目录递归处理，跳过符号链接。目标端多出的文件保留；有差异的同名文件**直接覆盖，不备份**。传输文件时保留来源的最后修改时间。源文件发生变化、文件被占用或目录与文件冲突时会报错，已完成的文件保留。
 
@@ -49,7 +49,7 @@ server 设置按所选连接模式显示对应选项：FRP 和直连隐藏云服
 
 在 server 主界面的“快速 配置 client 更新包”中登记一组兼容的通信核心和 UI 源码版本、对应文件。运行 `scripts/package.ps1` 后，弹窗会自动填写最近打包的版本和文件路径，确认后保存。服务端记录各文件的 SHA-256；client 启动后检查更新，也可在主界面手动检查。确认后只下载版本不同的组件，校验内容并重启安装；失败时尝试恢复旧的应用文件。资源同步时不创建备份，应用更新的回滚文件与资源文件无关。
 
-UI 更新不安装 Python 依赖。若更新包的 `requirements.txt` 中的依赖未满足，client 会提示手动安装，并保留当前版本。配置和密钥在应用目录之外，不包含在更新包中。
+UI 更新不安装 Python 依赖。若更新包的 `requirements.txt` 中的依赖未满足，client 会提示手动安装，并保留当前版本。配置和密钥在应用目录之外，不包含在更新包中。0.2.0 及更早版本从其他目录运行时无法自行在线更新，请先下载新版完整 client 压缩包并解压到所需目录一次，之后可直接在线更新该目录。
 
 ## 验证
 

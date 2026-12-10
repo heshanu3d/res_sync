@@ -32,11 +32,17 @@ class ClientHome(QWidget):
         update=QGroupBox("客户端更新");update_layout=QVBoxLayout(update)
         versions=read_yaml(ROOT/"versions.yaml",{})
         detail=QLabel(f"通信核心 {versions.get('core','未知')}  ·  界面 {versions.get('ui','未知')}");detail.setObjectName("subtitle");update_layout.addWidget(detail)
-        row=QHBoxLayout();row.addWidget(button("检查 client 更新",self.updates.check));row.addStretch();update_layout.addLayout(row);layout.addWidget(update)
+        self.update_status=QLabel("等待检查更新。")
+        self.update_progress=QProgressBar();self.update_progress.setRange(0,100);self.update_progress.setValue(0)
+        update_layout.addWidget(self.update_status);update_layout.addWidget(self.update_progress)
+        row=QHBoxLayout();row.addWidget(button("检查 client 更新",self.updates.check));row.addWidget(button("取消更新下载",self.updates.cancel));row.addStretch();update_layout.addLayout(row);layout.addWidget(update)
         layout.addStretch()
+
+    def running(self): return self.proc.running() or self.updates.proc.running()
 
     def fetch(self):
         try:
+            if self.updates.proc.running(): raise RuntimeError("请先等待或取消客户端更新。")
             for i in range(self.window.pages.count()):
                 page = self.window.pages.widget(i)
                 if page is not self and getattr(page, "running", lambda: False)():

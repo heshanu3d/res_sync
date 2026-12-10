@@ -113,19 +113,30 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 500, fmt.Errorf("invalid server update configuration"))
 			return
 		}
-		p := m.Package(r.URL.Query().Get("component"))
+		component := r.URL.Query().Get("component")
+		p := m.Package(component)
 		if p == nil {
 			fail(w, 404, fmt.Errorf("update package not found"))
 			return
 		}
+		event := activity.Event{Action: "update_file", Status: "start", Component: component, Version: p.Version}
+		h.log(r, event)
 		f, err := os.Open(p.Path)
 		if err != nil {
+			event.Status, event.Message = "error", "无法打开更新包"
+			h.log(r, event)
 			fail(w, 500, fmt.Errorf("cannot open update package"))
 			return
 		}
 		defer f.Close()
 		w.Header().Set("Content-Type", "application/octet-stream")
-		_, _ = io.Copy(w, f)
+		n, copyErr := io.Copy(w, f)
+		event.Bytes = n
+		event.Status = "done"
+		if copyErr != nil || n != p.Size {
+			event.Status, event.Message = "error", "更新包发送中断或大小与配置不符"
+		}
+		h.log(r, event)
 		return
 	}
 	if r.URL.Path == "/api/domains" && r.Method == http.MethodGet {
