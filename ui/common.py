@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -85,6 +86,10 @@ class Process(QObject):
         if self.running():
             raise RuntimeError("当前已有任务正在运行")
         self.pending = b""
+        details=[]
+        for flag in ("--domain","--direction","--component"):
+            if flag in args and args.index(flag)+1<len(args):details.append(flag[2:]+"="+args[args.index(flag)+1])
+        logging.getLogger("ressync").info("启动任务：%s %s",args[0] if args else "unknown"," ".join(details))
         self.proc.start(core_path(), args)
         if not self.proc.waitForStarted(5000):
             raise RuntimeError("无法启动通信核心：" + self.proc.errorString())
@@ -101,16 +106,21 @@ class Process(QObject):
         while b"\n" in self.pending:
             line, self.pending = self.pending.split(b"\n", 1)
             try:
-                self.message.emit(json.loads(line.decode("utf-8")))
+                value=json.loads(line.decode("utf-8"))
+                if value.get("phase") in ("error","done"):
+                    logging.getLogger("ressync").info("任务事件：%s %s",value.get("phase"),value.get("message",""))
+                self.message.emit(value)
             except (ValueError, UnicodeError):
                 self.message.emit({"phase": "log", "message": line.decode("utf-8", "replace")})
 
     def _finished(self, code, _status):
         self._read()
+        logging.getLogger("ressync").info("任务退出：%s",code)
         self.finished.emit(code)
 
 
 def error(parent, value):
+    logging.getLogger("ressync").error("操作失败：%s",value)
     QMessageBox.critical(parent, "ResSync", str(value))
 
 

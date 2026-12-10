@@ -11,3 +11,4 @@ config.local.*
 *.key
 *.pem
 *.crt
+ressync-*.log*

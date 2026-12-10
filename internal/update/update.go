@@ -12,6 +12,7 @@ type Package struct {
 	Version string `yaml:"version" json:"version"`
 	SHA256  string `yaml:"sha256" json:"sha256"`
 	Size    int64  `yaml:"size" json:"size"`
+	Notes   string `yaml:"notes,omitempty" json:"notes,omitempty"`
 	Path    string `yaml:"path" json:"-"`
 }
 type Manifest struct {

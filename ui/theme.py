@@ -20,7 +20,7 @@ QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; color:
 QPushButton { background: #ffffff; color: #29405f; border: 1px solid #d7e0ed; border-radius: 8px; padding: 8px 14px; min-height: 18px; }
 QPushButton:hover { border-color: #7594ef; background: #f1f5ff; }
 QPushButton:pressed { background: #e5edff; }
-QPushButton:disabled { color: #a3afc0; background: #f1f3f7; border-color: #e2e6ed; }
+QPushButton:disabled { color: #a3afc0; background: #ffffff; border-color: #e2e6ed; }
 QPushButton[primary="true"] { background: #345fe7; color: white; border-color: #345fe7; font-weight: 600; }
 QPushButton[primary="true"]:hover { background: #244dcc; border-color: #244dcc; }
 QLineEdit, QSpinBox, QComboBox, QTextEdit, QTableWidget { background: #ffffff; border: 1px solid #dbe3ef; border-radius: 8px; padding: 7px; selection-background-color: #dce7ff; selection-color: #14284a; }

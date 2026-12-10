@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import os
+import logging
+from logging.handlers import RotatingFileHandler
 import sys
 from pathlib import Path
 
 from PyQt6.QtCore import QTimer
+from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (QApplication, QHBoxLayout, QListWidget, QMainWindow,
                              QMessageBox, QStackedWidget, QWidget)
 
-from common import DATA, error, read_yaml, write_yaml
+from common import DATA, ROOT, error, read_yaml, write_yaml
 from server_ui import ServerHome, ServerSettings, ServerDomain
 from client_ui import ClientHome, ClientSettings, ClientDomain
 from theme import STYLE
+from about_ui import AboutPage
+from auto_updates import AutoUpdates
 
 
 class Window(QMainWindow):
@@ -26,7 +31,9 @@ class Window(QMainWindow):
         self.domains = read_yaml(self.domains_path, {"domains": []})
         if mode == "server":
             self.settings.setdefault("updates_file", str(self.root / "updates.yaml"))
-        self.setWindowTitle("ResSync " + ("Server" if mode == "server" else "Client"))
+        versions=read_yaml(ROOT/"versions.yaml",{})
+        self.setWindowTitle(f"ResSync {mode.title()} · UI {versions.get('ui','未知')} / 核心 {versions.get('core','未知')}")
+        self.setWindowIcon(QIcon(str(ROOT/"ui"/"assets"/(mode+".svg"))))
         self.resize(1180, 760)
         self.setMinimumSize(850, 600)
         self.tabs = QListWidget()
@@ -48,6 +55,7 @@ class Window(QMainWindow):
         self.tabs.currentRowChanged.connect(self.pages.setCurrentIndex)
         self.rebuild()
         if mode == "server":
+            self.auto_updates=AutoUpdates(self)
             QTimer.singleShot(300, self.home.auto_start)
         else:
             QTimer.singleShot(300, self.home.fetch)
@@ -55,6 +63,7 @@ class Window(QMainWindow):
             if update_result.exists():
                 message = update_result.read_text(encoding="utf-8")
                 update_result.unlink(missing_ok=True)
+                logging.getLogger("ressync").info("%s",message)
                 QTimer.singleShot(500, lambda: QMessageBox.information(self, "client 更新", message))
 
     def save_settings(self):
@@ -77,6 +86,7 @@ class Window(QMainWindow):
         for domain in self.domains.get("domains", []):
             page = ServerDomain(self, domain) if self.mode == "server" else ClientDomain(self, domain)
             self.add_page(domain.get("name", domain["id"]), page)
+        self.add_page("关于", AboutPage())
         self.tabs.blockSignals(False)
         self.tabs.setCurrentRow(min(select, self.tabs.count() - 1))
 
@@ -111,16 +121,35 @@ def main():
     if len(sys.argv) != 2 or sys.argv[1] not in ("server", "client"):
         print("usage: python ui/main.py server|client")
         return 2
+    log=logging.getLogger("ressync");log.setLevel(logging.INFO)
+    try:
+        handler=RotatingFileHandler(ROOT/("ressync-"+sys.argv[1]+".log"),maxBytes=5*1024*1024,backupCount=3,encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"));log.addHandler(handler)
+    except OSError:
+        pass
+    log.info("%s 启动，程序目录：%s",sys.argv[1],ROOT)
+    previous_hook=sys.excepthook
+    def report_exception(kind, value, traceback):
+        log.error("未处理的异常",exc_info=(kind,value,traceback))
+        previous_hook(kind,value,traceback)
+    sys.excepthook=report_exception
+    if os.name=="nt":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ResSync."+sys.argv[1])
+        except OSError:pass
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(ROOT/"ui"/"assets"/(sys.argv[1]+".svg"))))
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
     try:
         window = Window(sys.argv[1])
         window.show()
     except Exception as exc:
+        log.exception("界面启动失败")
         error(None, exc)
         return 1
-    return app.exec()
+    result=app.exec();log.info("程序退出：%s",result);return result
 
 
 if __name__ == "__main__":

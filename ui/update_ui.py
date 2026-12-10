@@ -129,6 +129,11 @@ class UpdateCheck:
         if not remote.get("core") or not remote.get("ui"):
             raise ValueError("server 需要同时登记一组兼容的通信核心与 UI 版本。")
         text="\n".join(f"{name}: {local.get(name,'未知')} → {remote[name]['version']}" for name in changes)
+        notes=[]
+        for name in changes:
+            note=remote[name].get("notes","").strip()
+            if note and note not in notes:notes.append(note)
+        text+="\n\n本次更新说明：\n"+("\n".join(notes) if notes else "服务端未提供更新说明。")
         if QMessageBox.question(self.home,"发现 client 更新",text+"\n\n将更新当前运行的客户端目录：\n"+str(ROOT)+"\n\n下载、校验并重启安装？")!=QMessageBox.StandardButton.Yes:
             self.home.update_status.setText("已取消更新。")
             return

@@ -1,3 +1,3 @@
 @echo off
 cd /d "%~dp0"
-python ui\main.py server
+start "" /b pythonw.exe "%~dp0ui\main.py" server

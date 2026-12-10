@@ -3,19 +3,29 @@ from __future__ import annotations
 import os
 import hashlib
 import json
+import logging
 import ssl
+import shutil
+import tempfile
 from pathlib import Path
 import re
 import shlex
 
 from PyQt6.QtCore import QProcess, QTimer
-from PyQt6.QtGui import QTextCursor
+from PyQt6.QtGui import QColor, QTextCharFormat, QTextCursor
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTextEdit,
     QVBoxLayout, QWidget, QScrollArea)
 
 from common import ROOT, certificate, choose_path, core_path, error, ident, overlap, secret, read_yaml, write_yaml
+from release_notes import notes_for
+
+
+def append_colored_log(widget, text, color):
+    cursor=widget.textCursor();cursor.movePosition(QTextCursor.MoveOperation.End)
+    fmt=QTextCharFormat();fmt.setForeground(QColor(color));cursor.insertText(text+"\n",fmt)
+    widget.setTextCursor(cursor);widget.ensureCursorVisible()
 
 
 def button(text, action):
@@ -31,10 +41,12 @@ def read_server_log(window):
     while b"\n" in window.server_log_pending:
         raw,window.server_log_pending=window.server_log_pending.split(b"\n",1)
         text=raw.decode("utf-8","replace").strip()
+        color="#55647d"
         if not text: continue
         if text.startswith("RESSYNC_EVENT "):
             try:
                 event=json.loads(text[len("RESSYNC_EVENT "):])
+                color={"start":"#315ed6","done":"#16856b","error":"#c13b4b"}.get(event.get("status"),"#55647d")
                 action={"config":"同步域配置", "download":"同步域资源", "upload":"上传域资源", "send_file":"发送文件", "receive_file":"接收文件", "update_file":"发送客户端更新包"}.get(event.get("action"),event.get("action","活动"))
                 status={"start":"开始", "done":"完成", "error":"失败"}.get(event.get("status"),event.get("status",""))
                 client=event.get("client") or event.get("address") or "客户端"
@@ -49,13 +61,12 @@ def read_server_log(window):
                 if event.get("message"):parts.append(event["message"])
                 text="  ·  ".join(parts)
             except (ValueError, TypeError):pass
-        window.server_log_lines.append(text)
+        logging.getLogger("ressync").info("%s",text)
+        window.server_log_lines.append((text,color))
         del window.server_log_lines[:-2000]
         home=getattr(window,"home",None)
         if home is not None and hasattr(home,"log"):
-            home.log.moveCursor(QTextCursor.MoveOperation.End)
-            home.log.insertPlainText(text+"\n")
-            home.log.ensureCursorVisible()
+            append_colored_log(home.log,text,color)
 
 
 class DomainDialog(QDialog):
@@ -156,23 +167,38 @@ class ServerHome(QWidget):
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("等待客户端连接。域配置、资源同步和上传的活动会显示在这里。")
         self.log.document().setMaximumBlockCount(2000)
-        self.log.setPlainText("\n".join(window.server_log_lines))
+        for text,color in window.server_log_lines:append_colored_log(self.log,text,color)
         self.proc.stateChanged.connect(self.state)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("<h2>Server 主界面</h2>"))
         layout.addWidget(self.status)
         tools = QHBoxLayout()
-        tools.addWidget(button("启动服务", self.start))
-        tools.addWidget(button("停止服务", self.stop))
+        self.start_button=button("启动服务", self.start);self.stop_button=button("停止服务", self.stop)
+        tools.addWidget(self.start_button)
+        tools.addWidget(self.stop_button)
         tools.addWidget(button("添加域", self.add_domain))
-        tools.addWidget(button("快速 配置 client 更新包", self.updates))
+        tools.addStretch()
         layout.addLayout(tools)
+        update_tools=QHBoxLayout()
+        update_tools.addWidget(button("快速 配置 client 更新包", self.updates))
+        update_tools.addWidget(button("启用自动更新包", self.enable_auto_updates));update_tools.addStretch()
+        layout.addLayout(update_tools)
+        if window.settings.get("update_source","auto")=="manual":source_text="更新包：手动配置"
+        elif getattr(getattr(window,"auto_updates",None),"signature",None):source_text="更新包：自动检测 · 已配置"
+        else:source_text="更新包：自动检测 · 等待打包"
+        self.update_source_status=QLabel(source_text)
+        layout.addWidget(self.update_source_status)
         heading=QLabel("客户端活动日志");heading.setObjectName("logHeading");layout.addWidget(heading)
         layout.addWidget(self.log)
         self.state()
 
     def state(self, *_):
-        self.status.setText("服务状态：运行中" if self.proc.state() != QProcess.ProcessState.NotRunning else "服务状态：已停止")
+        running=self.proc.state() != QProcess.ProcessState.NotRunning
+        self.status.setText("服务状态：运行中" if running else "服务状态：已停止")
+        self.status.setStyleSheet("color: #12805e; font-weight: 700;" if running else "color: #c43c4d; font-weight: 700;")
+        for control,enabled in ((self.start_button,not running),(self.stop_button,running)):
+            control.setEnabled(enabled);control.setProperty("primary",enabled)
+            control.style().unpolish(control);control.style().polish(control)
 
     def auto_start(self):
         if self.window.settings.get("secret"):
@@ -191,7 +217,11 @@ class ServerHome(QWidget):
                 return
             settings.update(domains_file=str(self.window.domains_path), cert_file=str(self.window.root / "server.crt"), key_file=str(self.window.root / "server.key"))
             self.window.save_settings()
-            self.proc.start(core_path(), ["server", "--config", str(self.window.settings_path)])
+            if not hasattr(self.window,"server_runtime"):
+                self.window.server_runtime=tempfile.TemporaryDirectory(prefix="ressync-server-")
+            runtime=Path(self.window.server_runtime.name)/Path(core_path()).name
+            shutil.copy2(core_path(),runtime)
+            self.proc.start(str(runtime), ["server", "--config", str(self.window.settings_path)])
             if not self.proc.waitForStarted(5000):
                 raise RuntimeError(self.proc.errorString())
         except Exception as exc:
@@ -209,6 +239,10 @@ class ServerHome(QWidget):
 
     def updates(self):
         UpdateDialog(self.window).exec()
+
+    def enable_auto_updates(self):
+        self.update_source_status.setText("更新包：自动检测 · 等待打包")
+        self.window.auto_updates.enable()
 
 
 class UpdateDialog(QDialog):
@@ -254,8 +288,10 @@ class UpdateDialog(QDialog):
                 h=hashlib.sha256()
                 with p.open("rb") as f:
                     for block in iter(lambda:f.read(1024*1024),b""):h.update(block)
-                data[kind]={"version":ver,"path":str(p.resolve()),"size":p.stat().st_size,"sha256":h.hexdigest()}
-            write_yaml(self.path,data);self.window.save_settings();self.accept()
+                data[kind]={"version":ver,"path":str(p.resolve()),"size":p.stat().st_size,"sha256":h.hexdigest(),"notes":notes_for(ver)}
+            write_yaml(self.path,data);self.window.settings["update_source"]="manual";self.window.save_settings()
+            if hasattr(self.window.home,"update_source_status"):self.window.home.update_source_status.setText("更新包：手动配置")
+            self.accept()
         except Exception as exc: error(self,exc)
 
 
