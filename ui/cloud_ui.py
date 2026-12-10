@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import json
 import shlex
 import subprocess
 import uuid
@@ -78,15 +79,21 @@ def apply_cloud(settings, install, source="local", binary=""):
     stage=".ressync-stage-"+uuid.uuid4().hex
     ssh_input(alias,"umask 077; mkdir -m 700 -- "+shlex.quote(stage))
     cfg={"server_listen":f"0.0.0.0:{settings.bridge_server_port.value()}","client_listen":f"0.0.0.0:{settings.cloud_port.value()}","secret":key,"cert_file":path+"/bridge.crt","key_file":path+"/bridge.key"}
-    ssh_input(alias,"umask 077; cat > "+shlex.quote(stage+"/bridge.yaml"),yaml.safe_dump(cfg,allow_unicode=True).encode("utf-8"))
-    if install:
-        ssh_input(alias,"umask 077; cat > "+shlex.quote(stage+"/service"),unit(path).encode())
-        if source=="local":
-            if not Path(binary).is_file():raise ValueError("请选择 Linux x64 桥接程序文件。")
-            r=subprocess.run(["scp",binary,alias+":"+stage+"/ressync-bridge"],capture_output=True,timeout=120)
-            if r.returncode:raise RuntimeError(r.stderr.decode("utf-8","replace"))
-        else:
-            ssh_input(alias,"curl -fL -o "+shlex.quote(stage+"/ressync-bridge")+" -- "+shlex.quote(RELEASE_URL))
+    try:
+        ssh_input(alias,"umask 077; cat > "+shlex.quote(stage+"/bridge.yaml"),yaml.safe_dump(cfg,allow_unicode=True).encode("utf-8"))
+        if install:
+            ssh_input(alias,"umask 077; cat > "+shlex.quote(stage+"/service"),unit(path).encode())
+            if source=="local":
+                if not Path(binary).is_file():raise ValueError("请选择 Linux x64 桥接程序文件。")
+                r=subprocess.run(["scp",binary,alias+":"+stage+"/ressync-bridge"],capture_output=True,timeout=120)
+                if r.returncode:raise RuntimeError(r.stderr.decode("utf-8","replace"))
+            else:
+                ssh_input(alias,"curl -fL -o "+shlex.quote(stage+"/ressync-bridge")+" -- "+shlex.quote(RELEASE_URL))
+    except Exception:
+        try:
+            ssh_input(alias,"rm -f "+" ".join(shlex.quote(stage+"/"+x) for x in ("bridge.yaml","service","ressync-bridge"))+"; rmdir "+shlex.quote(stage)+" 2>/dev/null || true")
+        except Exception:pass
+        raise
     q=shlex.quote; stage_var='"$HOME"/'+q(stage)
     cleanup=f"stty echo 2>/dev/null || true; rm -f {stage_var}/bridge.yaml {stage_var}/service {stage_var}/ressync-bridge; rmdir {stage_var} 2>/dev/null || true"
     lines=["set -e",f"cleanup() {{ {cleanup}; }}","trap cleanup EXIT","stty -echo","sudo -S -p 'sudo password: ' -v","stty echo",f"sudo -n install -d -m 700 {q(path)}",f"sudo -n install -m 600 {stage_var}/bridge.yaml {q(path+'/bridge.yaml')}"]
@@ -107,10 +114,16 @@ def manual_commands(settings, binary):
     alias=settings.ssh_alias.text().strip();path=settings.bridge_path.text().strip();check_values(alias,path);q=shlex.quote
     server_port=settings.bridge_server_port.value();client_port=settings.cloud_port.value()
     windows=f'scp "{binary}" {alias}:~/ressync-bridge-linux-amd64'
+    pycode=("import json,os;print(json.dumps({"
+        + '"server_listen":'+json.dumps(f"0.0.0.0:{server_port}")+','
+        + '"client_listen":'+json.dumps(f"0.0.0.0:{client_port}")+','
+        + '"secret":os.environ["RES_SYNC_BRIDGE_SECRET"],'
+        + '"cert_file":'+json.dumps(path+"/bridge.crt")+','
+        + '"key_file":'+json.dumps(path+"/bridge.key")+'}))')
     script=f'''set -eu
 read -rsp '桥接密钥: ' RES_SYNC_BRIDGE_SECRET; printf '\\n'; export RES_SYNC_BRIDGE_SECRET
 tmp=$(mktemp); chmod 600 "$tmp"; trap 'rm -f "$tmp"' EXIT
-python3 -c 'import json,os;print(json.dumps({{"server_listen":"0.0.0.0:{server_port}","client_listen":"0.0.0.0:{client_port}","secret":os.environ["RES_SYNC_BRIDGE_SECRET"],"cert_file":{path!r}+"/bridge.crt","key_file":{path!r}+"/bridge.key"}}))' > "$tmp"
+python3 -c {q(pycode)} > "$tmp"
 sudo install -d -m 700 {q(path)}
 sudo install -m 600 "$tmp" {q(path+'/bridge.yaml')}
 sudo install -m 755 "$HOME/ressync-bridge-linux-amd64" {q(path+'/ressync-bridge')}

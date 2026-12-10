@@ -1,4 +1,7 @@
 import shutil
+import shlex
+import os
+import json
 import subprocess
 import sys
 import unittest
@@ -27,6 +30,13 @@ class CloudCommandsTest(unittest.TestCase):
         self.assertIn('"D:\\res sync\\bridge"',windows)
         self.assertIn("45167",cloud);self.assertIn("45166",cloud)
         self.assertNotIn("example-plain-secret",cloud)
+        line=next(line for line in cloud.splitlines() if line.startswith("python3 -c "))
+        args=shlex.split(line)
+        result=subprocess.run([sys.executable,"-c",args[2]],capture_output=True,text=True,env=dict(os.environ,RES_SYNC_BRIDGE_SECRET="test-secret"))
+        self.assertEqual(result.returncode,0,result.stderr)
+        cfg=json.loads(result.stdout)
+        self.assertEqual(cfg["secret"],"test-secret")
+        self.assertEqual(cfg["cert_file"],"/opt/res-sync-bridge/bridge.crt")
         with self.assertRaises(ValueError):check_values("-oInjected","/opt/res-sync-bridge")
         with self.assertRaises(ValueError):check_values("host","/opt/../etc")
         git=shutil.which("git")
