@@ -1,0 +1,65 @@
+"""Executable-level smoke test using temporary files and a local TLS server."""
+import hashlib
+import json
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+CORE = ROOT / "build" / "ressync-core.exe"
+
+
+@unittest.skipUnless(CORE.exists(), "run scripts/build.ps1 first")
+class CLITest(unittest.TestCase):
+    def test_download_and_upload(self):
+        with tempfile.TemporaryDirectory(prefix="ressync-e2e-") as tmp:
+            root=Path(tmp);server=root/"source";client=root/"destination";server.mkdir();client.mkdir()
+            (server/"save.dat").write_bytes(b"server-content")
+            (client/"save.dat").write_bytes(b"client-content")
+            (client/"extra.dat").write_bytes(b"keep")
+            sock=socket.socket();sock.bind(("127.0.0.1",0));port=sock.getsockname()[1];sock.close()
+            def write(path,value):path.write_text(yaml.safe_dump(value,allow_unicode=True),encoding="utf-8")
+            domains=root/"domains.yaml";write(domains,{"domains":[{"id":"domain","name":"存档","enabled":True,"direction":"both","items":[{"id":"item","name":"存档目录","type":"directory","path":str(server)}]}]})
+            cert=root/"server.crt";key=root/"server.key"
+            cert_result=subprocess.run([str(CORE),"cert","--cert",str(cert),"--key",str(key)],capture_output=True,text=True,encoding="utf-8",check=True)
+            pin=json.loads(cert_result.stdout)["fingerprint"]
+            package=root/"core-package.bin";package.write_bytes(b"example-update-content")
+            updates=root/"updates.yaml";package_hash=hashlib.sha256(package.read_bytes()).hexdigest()
+            write(updates,{"core":{"version":"2.0.0","path":str(package),"size":package.stat().st_size,"sha256":package_hash}})
+            sc=root/"server.yaml";write(sc,{"listen":"127.0.0.1","port":port,"secret":"example-secret","domains_file":str(domains),"cert_file":str(cert),"key_file":str(key),"updates_file":str(updates)})
+            cc=root/"client.yaml";write(cc,{"address":f"127.0.0.1:{port}","secret":"example-secret","fingerprint":pin,"mappings":{"domain":{"item":str(client)}}})
+            proc=subprocess.Popen([str(CORE),"server","--config",str(sc)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                for _ in range(50):
+                    try:
+                        with socket.create_connection(("127.0.0.1",port),timeout=.2):break
+                    except OSError:time.sleep(.1)
+                else:self.fail("server did not start")
+                def run(*args):
+                    result=subprocess.run([str(CORE),*args],capture_output=True,text=True,encoding="utf-8",timeout=30)
+                    self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                    return result.stdout
+                manifest=json.loads(run("domains","--config",str(cc)))
+                self.assertNotIn(str(server),json.dumps(manifest))
+                update=json.loads(run("updates","--config",str(cc)))
+                self.assertEqual(update["core"]["sha256"],package_hash)
+                self.assertNotIn(str(package),json.dumps(update))
+                downloaded=root/"downloaded.bin"
+                run("download-update","--config",str(cc),"--component","core","--output",str(downloaded),"--expected-sha256",package_hash)
+                self.assertEqual(downloaded.read_bytes(),package.read_bytes())
+                run("sync","--config",str(cc),"--domain","domain","--direction","download")
+                self.assertEqual((client/"save.dat").read_bytes(),b"server-content")
+                self.assertEqual((client/"extra.dat").read_bytes(),b"keep")
+                (client/"save.dat").write_bytes(b"new-client-save")
+                run("sync","--config",str(cc),"--domain","domain","--direction","upload")
+                self.assertEqual((server/"save.dat").read_bytes(),b"new-client-save")
+            finally:
+                proc.terminate();proc.wait(timeout=10)
+
+
+if __name__ == "__main__":unittest.main()

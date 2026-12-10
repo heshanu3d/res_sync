@@ -1,0 +1,13 @@
+/build/
+/dist/
+__pycache__/
+*.py[cod]
+.venv/
+*.exe
+*.dll
+*.test
+.pytest_cache/
+config.local.*
+*.key
+*.pem
+*.crt

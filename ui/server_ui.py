@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+import os
+import hashlib
+import ssl
+from pathlib import Path
+import re
+import shlex
+
+from PyQt6.QtCore import QProcess, QTimer
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTextEdit,
+    QVBoxLayout, QWidget, QScrollArea)
+
+from common import certificate, choose_path, core_path, error, ident, overlap, secret, read_yaml, write_yaml
+
+
+def button(text, action):
+    b = QPushButton(text)
+    b.clicked.connect(lambda _checked=False: action())
+    return b
+
+
+class DomainDialog(QDialog):
+    def __init__(self, parent, value=None):
+        super().__init__(parent)
+        self.setWindowTitle("域配置")
+        self.resize(850, 480)
+        self.value = value or {"id": ident(), "name": "", "enabled": True, "direction": "download", "items": []}
+        self.name = QLineEdit(self.value["name"])
+        self.enabled = QCheckBox("启用")
+        self.enabled.setChecked(self.value.get("enabled", True))
+        self.direction = QComboBox()
+        self.direction.addItem("单向：server → client", "download")
+        self.direction.addItem("双向：同步和上传", "both")
+        self.direction.setCurrentIndex(1 if self.value.get("direction") == "both" else 0)
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["项目名称", "类型", "server 路径"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.ids = []
+        for item in self.value.get("items", []):
+            self.add_row(item)
+        form = QFormLayout()
+        form.addRow("域名称", self.name)
+        form.addRow("同步方向", self.direction)
+        form.addRow("状态", self.enabled)
+        tools = QHBoxLayout()
+        tools.addWidget(button("添加文件", lambda: self.add_row({"type": "file"})))
+        tools.addWidget(button("添加文件夹", lambda: self.add_row({"type": "directory"})))
+        tools.addWidget(button("选择路径", self.browse))
+        tools.addWidget(button("删除项目", self.remove))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.validate)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addLayout(tools)
+        layout.addWidget(self.table)
+        layout.addWidget(buttons)
+
+    def add_row(self, item):
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        self.ids.append(item.get("id", ident()))
+        for col, text in enumerate((item.get("name", ""), item.get("type", "file"), item.get("path", ""))):
+            cell = QTableWidgetItem(text)
+            if col == 1:
+                cell.setFlags(cell.flags() & ~cell.flags().ItemIsEditable)
+            self.table.setItem(row, col, cell)
+
+    def remove(self):
+        row = self.table.currentRow()
+        if row >= 0:
+            self.table.removeRow(row)
+            self.ids.pop(row)
+
+    def browse(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        kind = self.table.item(row, 1).text()
+        path = choose_path(self, kind, self.table.item(row, 2).text())
+        if path:
+            self.table.item(row, 2).setText(os.path.normpath(path))
+
+    def validate(self):
+        try:
+            name = self.name.text().strip()
+            if not name or not self.table.rowCount():
+                raise ValueError("请填写域名称并至少添加一个项目。")
+            items = []
+            for row, item_id in enumerate(self.ids):
+                name_i, kind, path = (self.table.item(row, c).text().strip() for c in range(3))
+                if not name_i or not os.path.isabs(path):
+                    raise ValueError("每个项目都需要名称和绝对路径。")
+                for existing in items:
+                    if overlap(path, existing["path"]):
+                        raise ValueError("同一域的项目路径不能重叠。")
+                items.append({"id": item_id, "name": name_i, "type": kind, "path": path})
+            self.value = {"id": self.value["id"], "name": name, "enabled": self.enabled.isChecked(), "direction": self.direction.currentData(), "items": items}
+            self.accept()
+        except Exception as exc:
+            error(self, exc)
+
+
+class ServerHome(QWidget):
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        if not hasattr(window, "server_process"):
+            window.server_process = QProcess(window)
+            window.server_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.proc = window.server_process
+        self.status = QLabel()
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.proc.readyReadStandardOutput.connect(self.read_log)
+        self.proc.stateChanged.connect(self.state)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("<h2>Server 主界面</h2>"))
+        layout.addWidget(self.status)
+        tools = QHBoxLayout()
+        tools.addWidget(button("启动服务", self.start))
+        tools.addWidget(button("停止服务", self.stop))
+        tools.addWidget(button("添加域", self.add_domain))
+        tools.addWidget(button("配置 client 更新包", self.updates))
+        layout.addLayout(tools)
+        layout.addWidget(self.log)
+        self.state()
+
+    def state(self, *_):
+        self.status.setText("服务状态：运行中" if self.proc.state() != QProcess.ProcessState.NotRunning else "服务状态：已停止")
+
+    def read_log(self):
+        self.log.append(bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace"))
+
+    def auto_start(self):
+        if self.window.settings.get("secret"):
+            self.start()
+            mode=self.window.settings.get("tunnel_autostart", "manual")
+            if mode == "ssh": self.window.settings_page.ssh_start()
+            elif mode == "bridge": self.window.settings_page.bridge_connect()
+
+    def start(self):
+        try:
+            if self.proc.state() != QProcess.ProcessState.NotRunning:
+                return
+            settings = self.window.settings
+            if not settings.get("secret"):
+                QMessageBox.information(self, "ResSync", "请先在设置中生成并保存共享密钥。")
+                return
+            settings.update(domains_file=str(self.window.domains_path), cert_file=str(self.window.root / "server.crt"), key_file=str(self.window.root / "server.key"))
+            self.window.save_settings()
+            self.proc.start(core_path(), ["server", "--config", str(self.window.settings_path)])
+            if not self.proc.waitForStarted(5000):
+                raise RuntimeError(self.proc.errorString())
+        except Exception as exc:
+            error(self, exc)
+
+    def stop(self):
+        self.proc.kill()
+
+    def add_domain(self):
+        dialog = DomainDialog(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.window.domains.setdefault("domains", []).append(dialog.value)
+            self.window.save_domains()
+            self.window.rebuild(len(self.window.domains["domains"]))
+
+    def updates(self):
+        UpdateDialog(self.window).exec()
+
+
+class UpdateDialog(QDialog):
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.setWindowTitle("配置 client 更新包")
+        self.path = Path(window.settings["updates_file"])
+        data = read_yaml(self.path, {})
+        self.fields = {}
+        form = QFormLayout()
+        for kind, label in (("core", "通信核心"), ("ui", "UI 源码 ZIP")):
+            info = data.get(kind) or {}
+            version = QLineEdit(info.get("version", "")); path = QLineEdit(info.get("path", ""))
+            self.fields[kind] = (version, path)
+            row = QHBoxLayout(); row.addWidget(path); row.addWidget(button("选择", lambda _=False, p=path: self.browse(p)))
+            form.addRow(label + "版本", version); form.addRow(label + "文件", row)
+        layout=QVBoxLayout(self);layout.addWidget(QLabel("登记一组兼容版本。两个组件可分别发布，客户端会按需一并更新。"));layout.addLayout(form)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.save);buttons.rejected.connect(self.reject);layout.addWidget(buttons)
+
+    def browse(self, field):
+        path = QFileDialog.getOpenFileName(self, "选择更新包", field.text())[0]
+        if path: field.setText(os.path.normpath(path))
+
+    def save(self):
+        try:
+            data={}
+            for kind,(version,path) in self.fields.items():
+                ver=version.text().strip();p=Path(path.text().strip())
+                if not ver or not p.is_file(): raise ValueError("请填写两个组件的版本，并选择存在的文件。")
+                if kind=="ui" and p.suffix.lower()!=".zip": raise ValueError("UI 更新包必须是 ZIP 文件。")
+                h=hashlib.sha256()
+                with p.open("rb") as f:
+                    for block in iter(lambda:f.read(1024*1024),b""):h.update(block)
+                data[kind]={"version":ver,"path":str(p.resolve()),"size":p.stat().st_size,"sha256":h.hexdigest()}
+            write_yaml(self.path,data);self.window.save_settings();self.accept()
+        except Exception as exc: error(self,exc)
+
+
+class ServerDomain(QWidget):
+    def __init__(self, window, domain):
+        super().__init__()
+        self.window, self.domain = window, domain
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("<h2>" + domain["name"].replace("<", "&lt;") + "</h2>"))
+        layout.addWidget(QLabel("方向：" + ("双向" if domain["direction"] == "both" else "server → client") + ("" if domain["enabled"] else "（已禁用）")))
+        table = QTableWidget(0, 3)
+        table.setHorizontalHeaderLabels(["名称", "类型", "server 路径"])
+        table.horizontalHeader().setStretchLastSection(True)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        for item in domain["items"]:
+            row = table.rowCount(); table.insertRow(row)
+            for col, value in enumerate((item["name"], item["type"], item["path"])):
+                table.setItem(row, col, QTableWidgetItem(value))
+        layout.addWidget(table)
+        row = QHBoxLayout()
+        row.addWidget(button("编辑域", self.edit))
+        row.addWidget(button("删除域配置", self.delete))
+        layout.addLayout(row)
+
+    def edit(self):
+        dialog = DomainDialog(self, self.domain)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            index = self.window.domains["domains"].index(self.domain)
+            self.window.domains["domains"][index] = dialog.value
+            self.window.save_domains(); self.window.rebuild(index + 1)
+
+    def delete(self):
+        if QMessageBox.question(self, "删除域", "删除该域配置？实际文件不会被删除。") == QMessageBox.StandardButton.Yes:
+            self.window.domains["domains"].remove(self.domain)
+            self.window.save_domains(); self.window.rebuild()
+
+
+class ServerSettings(QWidget):
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        s = window.settings
+        self.listen = QLineEdit(s.get("listen", "127.0.0.1"))
+        self.port = QSpinBox(); self.port.setRange(1, 65535); self.port.setValue(s.get("port", 8085))
+        self.secret = QLineEdit(s.get("secret", "")); self.secret.setEchoMode(QLineEdit.EchoMode.Password)
+        self.fp = QLineEdit(); self.fp.setReadOnly(True)
+        existing=window.root / "server.crt"
+        if existing.exists():
+            try:self.fp.setText(hashlib.sha256(ssl.PEM_cert_to_DER_cert(existing.read_text(encoding="ascii"))).hexdigest().upper())
+            except (ValueError,OSError):pass
+        self.ssh_alias = QLineEdit(s.get("ssh_alias", ""))
+        self.cloud_address = QLineEdit(s.get("cloud_address", ""))
+        self.cloud_port = QSpinBox(); self.cloud_port.setRange(1, 65535); self.cloud_port.setValue(s.get("cloud_port", 45166))
+        self.bridge_server_port = QSpinBox(); self.bridge_server_port.setRange(1, 65535); self.bridge_server_port.setValue(s.get("bridge_server_port", 45167))
+        self.bridge_path = QLineEdit(s.get("bridge_path", "/opt/res-sync-bridge"))
+        self.bridge_secret = QLineEdit(s.get("bridge_secret", "")); self.bridge_secret.setEchoMode(QLineEdit.EchoMode.Password)
+        self.bridge_fp = QLineEdit(s.get("bridge_fingerprint", ""))
+        self.bridge_address = QLineEdit(s.get("bridge_address", ""))
+        self.tunnel_mode=QComboBox()
+        self.tunnel_mode.addItem("手动启动", "manual");self.tunnel_mode.addItem("自动 SSH 隧道", "ssh");self.tunnel_mode.addItem("自动独立桥接", "bridge")
+        self.tunnel_mode.setCurrentIndex(max(0,self.tunnel_mode.findData(s.get("tunnel_autostart","manual"))))
+        form = QFormLayout()
+        form.addRow("监听地址", self.listen); form.addRow("监听端口", self.port)
+        form.addRow("共享密钥", self.secret)
+        tools = QHBoxLayout(); tools.addWidget(button("生成共享密钥", lambda: self.secret.setText(secret()))); tools.addWidget(button("显示／隐藏密钥", lambda: self.toggle(self.secret))); tools.addWidget(button("复制密钥", lambda: QApplication.clipboard().setText(self.secret.text())))
+        form.addRow("", tools)
+        form.addRow("server 证书指纹", self.fp); form.addRow("", button("生成／复制证书指纹", self.cert))
+        form.addRow("云服务器 SSH 别名", self.ssh_alias); form.addRow("云服务器地址", self.cloud_address)
+        form.addRow("云端 client 端口", self.cloud_port); form.addRow("云端桥接 server 端口", self.bridge_server_port)
+        form.addRow("云端桥接安装路径", self.bridge_path)
+        form.addRow("桥接密钥", self.bridge_secret)
+        bt = QHBoxLayout(); bt.addWidget(button("生成桥接密钥", lambda: self.bridge_secret.setText(secret()))); bt.addWidget(button("显示／隐藏", lambda: self.toggle(self.bridge_secret))); bt.addWidget(button("复制", lambda: QApplication.clipboard().setText(self.bridge_secret.text())))
+        form.addRow("", bt)
+        form.addRow("桥接证书指纹", self.bridge_fp)
+        form.addRow("桥接 server 地址（IP:端口）", self.bridge_address)
+        form.addRow("服务启动时",self.tunnel_mode)
+        outer = QVBoxLayout(self); scroll=QScrollArea();scroll.setWidgetResizable(True);content=QWidget();layout=QVBoxLayout(content);layout.addWidget(QLabel("<h2>Server 设置</h2>")); layout.addLayout(form)
+        row = QHBoxLayout(); row.addWidget(button("保存设置", self.save)); row.addWidget(button("SSH 隧道命令", self.ssh_commands)); row.addWidget(button("自动 SSH 隧道", self.ssh_start)); row.addWidget(button("停止 SSH 隧道", self.ssh_stop)); layout.addLayout(row)
+        row2=QHBoxLayout();row2.addWidget(button("云端桥接部署／密钥",self.cloud));row2.addWidget(button("启动桥接连接", self.bridge_connect));row2.addWidget(button("停止桥接连接", self.bridge_stop));layout.addLayout(row2)
+        self.bridge_status = QLabel("桥接连接：未启动")
+        layout.addWidget(self.bridge_status)
+        layout.addStretch();scroll.setWidget(content);outer.addWidget(scroll)
+
+    @staticmethod
+    def toggle(field):
+        field.setEchoMode(QLineEdit.EchoMode.Normal if field.echoMode() == QLineEdit.EchoMode.Password else QLineEdit.EchoMode.Password)
+
+    def cert(self):
+        try:
+            self.fp.setText(certificate(self.window.root / "server.crt", self.window.root / "server.key"))
+            QApplication.clipboard().setText(self.fp.text())
+        except Exception as exc: error(self, exc)
+
+    def save(self, show_message=True):
+        try:
+            if not self.listen.text().strip() or not self.secret.text(): raise ValueError("监听地址和共享密钥不能为空。")
+            self.window.settings.update(listen=self.listen.text().strip(), port=self.port.value(), secret=self.secret.text(), ssh_alias=self.ssh_alias.text().strip(), cloud_address=self.cloud_address.text().strip(), cloud_port=self.cloud_port.value(), bridge_server_port=self.bridge_server_port.value(), bridge_path=self.bridge_path.text().strip(), bridge_secret=self.bridge_secret.text(), bridge_fingerprint=self.bridge_fp.text().strip(), bridge_address=self.bridge_address.text().strip(), tunnel_autostart=self.tunnel_mode.currentData(), domains_file=str(self.window.domains_path), cert_file=str(self.window.root / "server.crt"), key_file=str(self.window.root / "server.key"))
+            self.window.save_settings()
+            if show_message: QMessageBox.information(self, "ResSync", "设置已保存；监听地址或端口变化后请重启服务。")
+            return True
+        except Exception as exc: error(self, exc);return False
+
+    def cloud(self):
+        from cloud_ui import CloudDialog
+        CloudDialog(self).exec()
+
+    def ssh_commands(self):
+        alias = self.ssh_alias.text().strip()
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", alias):
+            error(self, "请填写 SSH 配置中的连接别名（字母、数字、点、横线或下划线）。"); return
+        local=self.tunnel_local_host()
+        windows = f"ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -R 0.0.0.0:{self.cloud_port.value()}:{local}:{self.port.value()} {alias}"
+        cloud = "sudo install -d -m 755 /etc/ssh/sshd_config.d\nprintf 'AllowTcpForwarding remote\\nGatewayPorts clientspecified\\n' | sudo tee /etc/ssh/sshd_config.d/00-ressync.conf\nsudo sshd -t && sudo systemctl reload ssh\nsudo sshd -T | grep -E '^(allowtcpforwarding|gatewayports) '"
+        dialog = QDialog(self); dialog.setWindowTitle("SSH 隧道命令"); dialog.resize(850, 450); layout=QVBoxLayout(dialog)
+        layout.addWidget(QLabel("云服务器命令（可能需要放行云防火墙及安全组端口）：")); c=QTextEdit(); c.setPlainText(cloud); layout.addWidget(c); layout.addWidget(button("复制云端命令",lambda:QApplication.clipboard().setText(c.toPlainText())))
+        layout.addWidget(QLabel("Windows server 命令：")); w=QTextEdit(); w.setPlainText(windows); layout.addWidget(w); layout.addWidget(button("复制 Windows 命令",lambda:QApplication.clipboard().setText(w.toPlainText()))); dialog.exec()
+
+    def bridge_connect(self):
+        try:
+            if not self.save(show_message=False): return
+            if not hasattr(self.window,"bridge_process"):
+                self.window.bridge_process=QProcess(self.window)
+                self.window.bridge_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+                def bridge_log(w=self.window):
+                    text=bytes(w.bridge_process.readAllStandardOutput()).decode("utf-8","replace").strip()
+                    if text:w.settings_page.bridge_status.setText("桥接："+text[-500:])
+                self.window.bridge_process.readyReadStandardOutput.connect(bridge_log)
+            p=self.window.bridge_process
+            if p.state()!=QProcess.ProcessState.NotRunning: return
+            p.start(core_path(),["bridge-connect","--config",str(self.window.settings_path)])
+            if not p.waitForStarted(5000): raise RuntimeError(p.errorString())
+            self.bridge_status.setText("桥接连接进程已启动（正在连接或重试）")
+        except Exception as exc: error(self,exc)
+
+    def bridge_stop(self):
+        if hasattr(self.window,"bridge_process"): self.window.bridge_process.kill()
+        self.bridge_status.setText("桥接连接：已停止")
+
+    def ssh_start(self):
+        alias=self.ssh_alias.text().strip()
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*",alias):error(self,"请填写 SSH 别名。");return
+        if not hasattr(self.window,"ssh_process"):
+            self.window.ssh_process=QProcess(self.window)
+            self.window.ssh_timer=QTimer(self.window);self.window.ssh_timer.setInterval(5000)
+            self.window.ssh_timer.timeout.connect(lambda w=self.window: ssh_retry(w))
+        self.window.ssh_args=["-N","-T","-o","BatchMode=yes","-o","ExitOnForwardFailure=yes","-o","ServerAliveInterval=30","-o","ServerAliveCountMax=3","-R",f"0.0.0.0:{self.cloud_port.value()}:{self.tunnel_local_host()}:{self.port.value()}",alias]
+        self.window.ssh_timer.start();ssh_retry(self.window)
+        self.bridge_status.setText("SSH 隧道自动连接已启动；请确保密钥已加入 SSH agent。")
+
+    def ssh_stop(self):
+        if hasattr(self.window,"ssh_timer"):self.window.ssh_timer.stop()
+        if hasattr(self.window,"ssh_process"):self.window.ssh_process.kill()
+        self.bridge_status.setText("SSH 隧道自动连接已停止。")
+
+    def tunnel_local_host(self):
+        host=self.listen.text().strip().strip("[]")
+        if host in ("", "0.0.0.0"):return "127.0.0.1"
+        if host=="::":return "[::1]"
+        return "["+host+"]" if ":" in host else host
+
+
+def ssh_retry(window):
+    p=window.ssh_process
+    if p.state()==QProcess.ProcessState.NotRunning:p.start("ssh",window.ssh_args)
