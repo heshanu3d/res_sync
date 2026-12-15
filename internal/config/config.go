@@ -9,16 +9,18 @@ import (
 )
 
 type Server struct {
-	Listen            string `yaml:"listen"`
-	Port              int    `yaml:"port"`
-	Secret            string `yaml:"secret"`
-	DomainsFile       string `yaml:"domains_file"`
-	CertFile          string `yaml:"cert_file"`
-	KeyFile           string `yaml:"key_file"`
-	BridgeAddress     string `yaml:"bridge_address"`
-	BridgeSecret      string `yaml:"bridge_secret"`
-	BridgeFingerprint string `yaml:"bridge_fingerprint"`
-	UpdatesFile       string `yaml:"updates_file"`
+	Listen              string `yaml:"listen"`
+	Port                int    `yaml:"port"`
+	Secret              string `yaml:"secret"`
+	DomainsFile         string `yaml:"domains_file"`
+	CertFile            string `yaml:"cert_file"`
+	KeyFile             string `yaml:"key_file"`
+	BridgeAddress       string `yaml:"bridge_address"`
+	BridgeSecret        string `yaml:"bridge_secret"`
+	BridgeFingerprint   string `yaml:"bridge_fingerprint"`
+	UpdatesFile         string `yaml:"updates_file"`
+	ScanIntervalMinutes int    `yaml:"scan_interval_minutes"`
+	ConfigPath          string `yaml:"-"`
 }
 type Bridge struct {
 	ServerListen string `yaml:"server_listen"`
@@ -35,6 +37,7 @@ type Client struct {
 	BridgeSecret      string                       `yaml:"bridge_secret"`
 	BridgeFingerprint string                       `yaml:"bridge_fingerprint"`
 	Mappings          map[string]map[string]string `yaml:"mappings"`
+	PendingUploads    map[string]string            `yaml:"pending_uploads"`
 }
 
 func Read(path string, out any) error {

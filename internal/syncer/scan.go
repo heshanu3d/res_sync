@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -119,6 +120,10 @@ func ScanMetadata(ctx context.Context, items []model.Item, allowMissing bool) (M
 func scan(ctx context.Context, items []model.Item, allowMissing, hashes bool) (Manifest, error) {
 	m := Manifest{Entries: []Entry{}, Skipped: []string{}}
 	for _, item := range items {
+		filter, err := NewFilter(item)
+		if err != nil {
+			return m, err
+		}
 		root, err := Resolve(item, "")
 		if err != nil {
 			return m, err
@@ -133,14 +138,25 @@ func scan(ctx context.Context, items []model.Item, allowMissing, hashes bool) (M
 		if (item.Type == "directory") != info.IsDir() {
 			return m, fmt.Errorf("type mismatch: %s", root)
 		}
-		err = filepath.WalkDir(root, func(path string, ent fs.DirEntry, err error) error {
+		var itemEntries []Entry
+		neededDirs := map[string]bool{}
+		markParents := func(rel string) {
+			for rel != "" {
+				rel = path.Dir(rel)
+				if rel == "." {
+					rel = ""
+				}
+				neededDirs[rel] = true
+			}
+		}
+		err = filepath.WalkDir(root, func(filePath string, ent fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
 			if err = ctx.Err(); err != nil {
 				return err
 			}
-			rel, err := filepath.Rel(root, path)
+			rel, err := filepath.Rel(root, filePath)
 			if err != nil {
 				return err
 			}
@@ -148,6 +164,16 @@ func scan(ctx context.Context, items []model.Item, allowMissing, hashes bool) (M
 				rel = ""
 			}
 			rel = filepath.ToSlash(rel)
+			if filter.Blacklisted(rel) {
+				if ent.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			allowed := filter.Allowed(rel)
+			if !allowed && !ent.IsDir() {
+				return nil
+			}
 			if ent.Type()&os.ModeSymlink != 0 {
 				m.Skipped = append(m.Skipped, item.ID+":"+rel)
 				if ent.IsDir() {
@@ -166,7 +192,7 @@ func scan(ctx context.Context, items []model.Item, allowMissing, hashes bool) (M
 					return nil
 				}
 				if hashes {
-					entry.Hash, info, err = HashFile(ctx, path)
+					entry.Hash, info, err = HashFile(ctx, filePath)
 					if err != nil {
 						return err
 					}
@@ -174,11 +200,20 @@ func scan(ctx context.Context, items []model.Item, allowMissing, hashes bool) (M
 					entry.Mtime = info.ModTime().UnixNano()
 				}
 			}
-			m.Entries = append(m.Entries, entry)
+			if allowed && rel != "" {
+				markParents(rel)
+			}
+			itemEntries = append(itemEntries, entry)
 			return nil
 		})
 		if err != nil {
 			return m, err
+		}
+		for _, entry := range itemEntries {
+			if entry.Dir && filter.HasWhitelist() && !neededDirs[entry.Rel] && (entry.Rel == "" || !filter.Allowed(entry.Rel)) {
+				continue
+			}
+			m.Entries = append(m.Entries, entry)
 		}
 	}
 	return m, nil

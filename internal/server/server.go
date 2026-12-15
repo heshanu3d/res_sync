@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bufio"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -40,14 +42,25 @@ func Run(cfg config.Server) error {
 		return err
 	}
 	fmt.Printf("server listening on %s:%d; certificate SHA-256: %s\n", cfg.Listen, cfg.Port, pin)
-	h := &handler{cfg: cfg}
+	tracker := newScanTracker(cfg)
+	tracker.run()
+	go func() {
+		s := bufio.NewScanner(os.Stdin)
+		for s.Scan() {
+			if s.Text() == "scan_all" {
+				tracker.schedule(true)
+			}
+		}
+	}()
+	h := &handler{cfg: cfg, tracker: tracker}
 	s := &http.Server{Addr: net.JoinHostPort(cfg.Listen, strconv.Itoa(cfg.Port)), Handler: h, ReadHeaderTimeout: 15 * time.Second}
 	return s.ListenAndServeTLS(cfg.CertFile, cfg.KeyFile)
 }
 
 type handler struct {
-	cfg  config.Server
-	emit func(activity.Event)
+	cfg     config.Server
+	emit    func(activity.Event)
+	tracker *scanTracker
 }
 
 func (h *handler) log(r *http.Request, event activity.Event) {
@@ -140,9 +153,17 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/domains" && r.Method == http.MethodGet {
-		visible := model.Domains{Domains: []model.Domain{}}
+		visible := model.Domains{Groups: ds.Groups, Domains: []model.Domain{}}
 		for _, d := range ds.Domains {
 			if d.Enabled {
+				if h.tracker != nil {
+					state := h.tracker.state(d.ID)
+					d.Revision, d.UpdatedAt, d.ScannedAt, d.ScanStatus, d.UploadToken = state.Revision, state.UpdatedAt, state.ScannedAt, state.Status, state.UploadToken
+					d.UploadRevision = state.UploadRevision
+					if d.ScanStatus == "" {
+						d.ScanStatus = "pending"
+					}
+				}
 				visible.Domains = append(visible.Domains, d)
 			}
 		}
@@ -184,6 +205,39 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, err)
 		return
 	}
+	if r.URL.Path == "/api/domain-scan" && r.Method == http.MethodPost {
+		if h.tracker == nil {
+			fail(w, 503, fmt.Errorf("scan service unavailable"))
+			return
+		}
+		var body struct {
+			Token string `json:"token"`
+		}
+		if err = json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&body); err != nil || len(body.Token) != 32 {
+			fail(w, 400, fmt.Errorf("invalid scan token"))
+			return
+		}
+		if _, err = hex.DecodeString(body.Token); err != nil {
+			fail(w, 400, fmt.Errorf("invalid scan token"))
+			return
+		}
+		if err = h.tracker.enqueue(d.ID, body.Token); err != nil {
+			fail(w, 500, fmt.Errorf("cannot schedule domain scan"))
+			return
+		}
+		respond(w, 200, map[string]string{"status": "pending"})
+		return
+	}
+	for _, item := range d.Items {
+		if err := model.ValidateFilterMode(item.Whitelist, item.Blacklist); err != nil {
+			fail(w, http.StatusConflict, err)
+			return
+		}
+		if (len(item.Whitelist) > 0 || len(item.Blacklist) > 0) && r.Header.Get("X-ResSync-Filter-Version") != "1" {
+			fail(w, http.StatusUpgradeRequired, fmt.Errorf("客户端通信核心不支持文件夹筛选规则，请先更新客户端后再同步"))
+			return
+		}
+	}
 	if r.URL.Path == "/api/manifest" && r.Method == http.MethodGet {
 		var m syncer.Manifest
 		if r.URL.Query().Get("metadata") == "true" {
@@ -208,6 +262,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			item, e := d.FindItem(entries[i].ItemID)
 			if e != nil {
 				fail(w, 400, e)
+				return
+			}
+			filter, e := syncer.NewFilter(item)
+			if e != nil || !filter.Allowed(entries[i].Rel) {
+				fail(w, http.StatusForbidden, fmt.Errorf("路径被文件夹筛选规则排除"))
 				return
 			}
 			path, e := syncer.Resolve(item, entries[i].Rel)
@@ -235,6 +294,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p, err := syncer.Resolve(item, r.URL.Query().Get("path"))
 	if err != nil {
 		fail(w, 400, domainError(err, d.Items))
+		return
+	}
+	filter, err := syncer.NewFilter(item)
+	if err != nil || !filter.Allowed(r.URL.Query().Get("path")) {
+		fail(w, http.StatusForbidden, fmt.Errorf("路径被文件夹筛选规则排除"))
 		return
 	}
 	if (r.Method == http.MethodPut || r.URL.Path == "/api/mkdir") && d.Direction != "both" {
