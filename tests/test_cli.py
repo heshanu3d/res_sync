@@ -1,6 +1,7 @@
 """Executable-level smoke test using temporary files and a local TLS server."""
 import hashlib
 import json
+import os
 import socket
 import subprocess
 import tempfile
@@ -11,10 +12,10 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-CORE = ROOT / "build" / "ressync-core.exe"
+CORE = ROOT / "build" / ("ressync-core.exe" if os.name == "nt" else "ressync-core")
 
 
-@unittest.skipUnless(CORE.exists(), "run scripts/build.ps1 first")
+@unittest.skipUnless(CORE.exists(), "build the communication core first")
 class CLITest(unittest.TestCase):
     def test_download_and_upload(self):
         with tempfile.TemporaryDirectory(prefix="ressync-e2e-") as tmp:
@@ -24,7 +25,7 @@ class CLITest(unittest.TestCase):
             (client/"extra.dat").write_bytes(b"keep")
             sock=socket.socket();sock.bind(("127.0.0.1",0));port=sock.getsockname()[1];sock.close()
             def write(path,value):path.write_text(yaml.safe_dump(value,allow_unicode=True),encoding="utf-8")
-            domains=root/"domains.yaml";write(domains,{"domains":[{"id":"domain","name":"存档","enabled":True,"direction":"both","items":[{"id":"item","name":"存档目录","type":"directory","path":str(server)}]}]})
+            domains=root/"domains.yaml";write(domains,{"groups":[{"id":"group","name":"游戏"}],"domains":[{"id":"domain","name":"存档","group_id":"group","enabled":True,"direction":"both","items":[{"id":"item","name":"存档目录","type":"directory","path":str(server)}]}]})
             cert=root/"server.crt";key=root/"server.key"
             cert_result=subprocess.run([str(CORE),"cert","--cert",str(cert),"--key",str(key)],capture_output=True,text=True,encoding="utf-8",check=True)
             pin=json.loads(cert_result.stdout)["fingerprint"]
@@ -45,6 +46,8 @@ class CLITest(unittest.TestCase):
                     self.assertEqual(result.returncode,0,result.stdout+result.stderr)
                     return result.stdout
                 manifest=json.loads(run("domains","--config",str(cc)))
+                self.assertEqual(manifest["groups"], [{"id":"group", "name":"游戏"}])
+                self.assertEqual(manifest["domains"][0]["group_id"], "group")
                 self.assertNotIn(str(server),json.dumps(manifest))
                 update=json.loads(run("updates","--config",str(cc)))
                 self.assertEqual(update["core"]["sha256"],package_hash)

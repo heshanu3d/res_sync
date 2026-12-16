@@ -140,7 +140,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/domains" && r.Method == http.MethodGet {
-		visible := model.Domains{Domains: []model.Domain{}}
+		visible := model.Domains{Groups: ds.Groups, Domains: []model.Domain{}}
 		for _, d := range ds.Domains {
 			if d.Enabled {
 				visible.Domains = append(visible.Domains, d)

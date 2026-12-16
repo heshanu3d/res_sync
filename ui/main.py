@@ -6,9 +6,9 @@ from logging.handlers import RotatingFileHandler
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import QTimer
-from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import (QApplication, QHBoxLayout, QListWidget, QMainWindow,
+from PyQt6.QtCore import QTimer, Qt
+from PyQt6.QtGui import QColor, QIcon
+from PyQt6.QtWidgets import (QApplication, QHBoxLayout, QListWidget, QListWidgetItem, QMainWindow,
                              QMessageBox, QStackedWidget, QWidget)
 
 from common import DATA, ROOT, error, read_yaml, write_yaml
@@ -52,7 +52,7 @@ class Window(QMainWindow):
         layout.addWidget(sidebar)
         layout.addWidget(self.pages, 1)
         self.setCentralWidget(box)
-        self.tabs.currentRowChanged.connect(self.pages.setCurrentIndex)
+        self.tabs.currentRowChanged.connect(self.select_page)
         self.rebuild()
         if mode == "server":
             self.auto_updates=AutoUpdates(self)
@@ -83,17 +83,63 @@ class Window(QMainWindow):
         self.add_page("主界面", self.home)
         self.settings_page = ServerSettings(self) if self.mode == "server" else ClientSettings(self)
         self.add_page("设置", self.settings_page)
-        for domain in self.domains.get("domains", []):
-            page = ServerDomain(self, domain) if self.mode == "server" else ClientDomain(self, domain)
-            self.add_page(domain.get("name", domain["id"]), page)
+        domains = self.domains.get("domains", [])
+        groups = self.domains.get("groups") or []
+        if self.mode == "client" and (groups or any(d.get("group_id") for d in domains)):
+            grouped_ids = set()
+            for group in groups:
+                group_id = group.get("id")
+                members = [d for d in domains if d.get("group_id") == group_id and group_id]
+                if members:
+                    self.add_group(group.get("name") or "未命名分组")
+                    for domain in members:
+                        self.add_domain(domain, grouped=True)
+                    grouped_ids.add(group_id)
+            unknown = [d for d in domains if d.get("group_id") and d["group_id"] not in grouped_ids]
+            if unknown:
+                self.add_group("未知分组")
+                for domain in unknown:
+                    self.add_domain(domain, grouped=True)
+            ungrouped = [d for d in domains if not d.get("group_id")]
+            if ungrouped:
+                self.add_group("未分组")
+                for domain in ungrouped:
+                    self.add_domain(domain, grouped=True)
+        else:
+            for domain in domains:
+                self.add_domain(domain)
         self.add_page("关于", AboutPage())
         self.tabs.blockSignals(False)
-        self.tabs.setCurrentRow(min(select, self.tabs.count() - 1))
+        for row in range(self.tabs.count()):
+            if self.tabs.item(row).data(Qt.ItemDataRole.UserRole) == select:
+                self.tabs.setCurrentRow(row)
+                break
+        else:
+            self.tabs.setCurrentRow(0)
+
+    def add_domain(self, domain, grouped=False):
+        page = ServerDomain(self, domain) if self.mode == "server" else ClientDomain(self, domain)
+        self.add_page(("    " if grouped else "") + domain.get("name", domain["id"]), page)
+
+    def add_group(self, name):
+        item = QListWidgetItem(name)
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable & ~Qt.ItemFlag.ItemIsEnabled)
+        font = item.font()
+        font.setBold(True)
+        item.setFont(font)
+        item.setForeground(QColor("#aebdd5"))
+        self.tabs.addItem(item)
 
     def add_page(self, title, page):
         if page.layout(): page.layout().setContentsMargins(28, 24, 28, 24)
-        self.tabs.addItem(title)
-        self.pages.addWidget(page)
+        item = QListWidgetItem(title)
+        item.setData(Qt.ItemDataRole.UserRole, self.pages.addWidget(page))
+        self.tabs.addItem(item)
+
+    def select_page(self, row):
+        item = self.tabs.item(row) if row >= 0 else None
+        if item is not None and item.data(Qt.ItemDataRole.UserRole) is not None:
+            self.pages.setCurrentIndex(item.data(Qt.ItemDataRole.UserRole))
 
     def closeEvent(self, event):
         if self.mode == "client":

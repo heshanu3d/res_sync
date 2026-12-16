@@ -21,13 +21,17 @@ python -m pip install -r requirements.txt
 
 在 client 电脑上准备 Python 和依赖，将 `client-windows-x64.zip` 解压到有写入权限的目录（例如下载目录下的独立文件夹），然后运行该目录中的 `start-client.cmd`。在线更新会更新当前运行的 client 所在目录；配置和密钥存放在 `%LOCALAPPDATA%\ResSync\client`。具体依赖见 `CLIENT-DEPENDENCIES.md`。
 
+## Linux 客户端（x86-64）
+
+在安装 Go 的构建机上执行 `./scripts/package-linux.sh`，生成 `build/client-linux-amd64.tar.gz`。解压后运行 `./install-client-deps.sh` 安装 Python 依赖，再运行 `./start-client.sh` 启动。需要 Linux 图形桌面、Python 3.10+ 和 venv；详细说明见包内 `CLIENT-LINUX.md`。Linux 客户端不会安装 Windows 在线更新包，升级时请使用新版 Linux 包。
+
 ## 配置同步
 
 1. server 设置中生成共享密钥和证书指纹，保存监听地址及端口；默认监听 `127.0.0.1:8085`。启动服务并在主界面添加域。域中每项配置名称、文件或文件夹类型和 server 路径。
 2. 将共享密钥和证书指纹通过可信渠道提供给 client。在 client 设置中填写可访问的 server 地址（如 `frp-bar.com:45166`）、密钥和指纹，点击“测试连接”。
 3. client 主界面同步域配置，在域界面为所有项目配置本地绝对路径。点击“同步”从 server 下载；双向域还可以点击“上传”。
 
-client 每次启动尝试获取域配置；失败时继续显示上次的配置。域和项目内部 ID 不因改名改变。server 本地路径不在域配置接口中传给 client。
+client 每次启动尝试获取域配置；失败时继续显示上次的配置。服务端配置的分组会随域同步并显示在客户端导航栏；没有分组的域显示在“未分组”。域和项目内部 ID 不因改名改变。server 本地路径不在域配置接口中传给 client。
 
 server 主界面显示客户端的域配置同步、文件发送和接收、资源同步／上传及更新包发送的开始和结果日志。更新包的发送完成表示服务器已发送数据，并不表示客户端已安装成功。日志只在当前 server 会话中显示。
 

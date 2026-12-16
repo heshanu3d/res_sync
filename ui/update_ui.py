@@ -73,6 +73,9 @@ class UpdateCheck:
         self.stage = None
 
     def check(self, automatic=False):
+        if os.name != "nt":
+            self.home.update_status.setText("Linux 客户端请使用新版 Linux 包手动更新。")
+            return
         if self.proc.running() or self.home.proc.running() or not self.window.settings.get("address"):
             return
         self.automatic=automatic; self.action="check";self.data=None;self.failure="";self.cancelled=False

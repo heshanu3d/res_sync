@@ -145,7 +145,7 @@ class DomainDialog(QDialog):
                     if overlap(path, existing["path"]):
                         raise ValueError("同一域的项目路径不能重叠。")
                 items.append({"id": item_id, "name": name_i, "type": kind, "path": path})
-            self.value = {"id": self.value["id"], "name": name, "enabled": self.enabled.isChecked(), "direction": self.direction.currentData(), "items": items}
+            self.value = {**self.value, "name": name, "enabled": self.enabled.isChecked(), "direction": self.direction.currentData(), "items": items}
             self.accept()
         except Exception as exc:
             error(self, exc)

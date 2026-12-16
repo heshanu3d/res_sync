@@ -16,14 +16,20 @@ type Item struct {
 	Type string `json:"type" yaml:"type"`
 	Path string `json:"-" yaml:"path"`
 }
+type Group struct {
+	ID   string `json:"id" yaml:"id"`
+	Name string `json:"name" yaml:"name"`
+}
 type Domain struct {
 	ID        string `json:"id" yaml:"id"`
 	Name      string `json:"name" yaml:"name"`
+	GroupID   string `json:"group_id,omitempty" yaml:"group_id,omitempty"`
 	Enabled   bool   `json:"enabled" yaml:"enabled"`
 	Direction string `json:"direction" yaml:"direction"`
 	Items     []Item `json:"items" yaml:"items"`
 }
 type Domains struct {
+	Groups  []Group  `json:"groups,omitempty" yaml:"groups,omitempty"`
 	Domains []Domain `json:"domains" yaml:"domains"`
 }
 
