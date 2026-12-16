@@ -3,7 +3,9 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -72,14 +74,21 @@ func (c *Client) DownloadUpdate(ctx context.Context, component, output, expected
 }
 
 type Event struct {
-	Phase      string   `json:"phase"`
-	Message    string   `json:"message,omitempty"`
-	Current    string   `json:"current,omitempty"`
-	Bytes      int64    `json:"bytes,omitempty"`
-	TotalBytes int64    `json:"total_bytes,omitempty"`
-	Files      int      `json:"files,omitempty"`
-	TotalFiles int      `json:"total_files,omitempty"`
-	Skipped    []string `json:"skipped,omitempty"`
+	Phase            string   `json:"phase"`
+	Message          string   `json:"message,omitempty"`
+	Current          string   `json:"current,omitempty"`
+	Bytes            int64    `json:"bytes,omitempty"`
+	TotalBytes       int64    `json:"total_bytes,omitempty"`
+	Files            int      `json:"files,omitempty"`
+	TotalFiles       int      `json:"total_files,omitempty"`
+	Skipped          []string `json:"skipped,omitempty"`
+	StartRevision    string   `json:"start_revision,omitempty"`
+	StartScanStatus  string   `json:"start_scan_status,omitempty"`
+	StartUploadToken string   `json:"start_upload_token,omitempty"`
+	CurrentRevision  string   `json:"current_revision,omitempty"`
+	ScanStatus       string   `json:"scan_status,omitempty"`
+	UploadToken      string   `json:"upload_token,omitempty"`
+	ScanError        string   `json:"scan_error,omitempty"`
 }
 type Reporter func(Event)
 
@@ -129,6 +138,7 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 		return nil, err
 	}
 	r.Header.Set("Authorization", "Bearer "+c.cfg.Secret)
+	r.Header.Set("X-ResSync-Filter-Version", "1")
 	if hostname, e := os.Hostname(); e == nil {
 		r.Header.Set("X-ResSync-Client", base64.RawURLEncoding.EncodeToString([]byte(hostname)))
 	}
@@ -151,6 +161,17 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 }
 func (c *Client) Domains(ctx context.Context) (model.Domains, error) {
 	return c.domains(ctx, false)
+}
+func (c *Client) RequestScan(ctx context.Context, domainID, token string) error {
+	b, err := json.Marshal(map[string]string{"token": token})
+	if err != nil {
+		return err
+	}
+	res, err := c.request(ctx, "POST", "/api/domain-scan", url.Values{"domain": {domainID}}, bytes.NewReader(b), nil)
+	if err == nil {
+		res.Body.Close()
+	}
+	return err
 }
 func (c *Client) domains(ctx context.Context, internal bool) (model.Domains, error) {
 	headers := map[string]string{}
@@ -345,6 +366,15 @@ func (c *Client) Sync(ctx context.Context, domainID, direction string, report Re
 				err = os.MkdirAll(p, 0700)
 			}
 		} else {
+			filter, e2 := syncer.NewFilter(it)
+			if e2 != nil {
+				return e2
+			}
+			// Nonmatching parent directories are only scaffolding for allowed
+			// descendants; Receive/MkdirAll creates them when needed.
+			if !filter.Allowed(e.Rel) {
+				continue
+			}
 			q := url.Values{"domain": {domainID}, "item": {e.ItemID}, "path": {e.Rel}}
 			var res *http.Response
 			res, err = c.request(ctx, "POST", "/api/mkdir", q, nil, nil)
@@ -414,7 +444,30 @@ func (c *Client) Sync(ctx context.Context, domainID, direction string, report Re
 		completedFiles++
 		transferredBytes = done
 	}
-	report(Event{Phase: "done", Message: "同步完成", Bytes: done, TotalBytes: plan.TotalBytes, Files: len(plan.Files), TotalFiles: len(plan.Files), Skipped: skipped})
+	completion := Event{Phase: "done", Message: "同步完成", Bytes: done, TotalBytes: plan.TotalBytes, Files: len(plan.Files), TotalFiles: len(plan.Files), Skipped: skipped, StartRevision: domain.Revision, StartScanStatus: domain.ScanStatus, StartUploadToken: domain.UploadToken}
+	if direction == "upload" {
+		var token [16]byte
+		if _, e := rand.Read(token[:]); e != nil {
+			completion.ScanError = "无法生成上传扫描标识"
+		} else {
+			completion.UploadToken = hex.EncodeToString(token[:])
+			scanCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if e := c.RequestScan(scanCtx, domainID, completion.UploadToken); e != nil {
+				completion.ScanError = e.Error()
+			}
+			cancel()
+		}
+	} else {
+		checkCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if latest, e := c.domains(checkCtx, true); e == nil {
+			if current, e := latest.Find(domainID); e == nil {
+				completion.CurrentRevision = current.Revision
+				completion.ScanStatus = current.ScanStatus
+			}
+		}
+		cancel()
+	}
+	report(completion)
 	return nil
 }
 

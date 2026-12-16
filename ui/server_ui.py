@@ -6,16 +6,19 @@ import json
 import logging
 import ssl
 import shutil
+import subprocess
 import tempfile
+from datetime import datetime
 from pathlib import Path
 import re
 import shlex
 
-from PyQt6.QtCore import QProcess, QTimer
+import yaml
+from PyQt6.QtCore import QProcess, QTimer, Qt
 from PyQt6.QtGui import QColor, QTextCharFormat, QTextCursor
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTextEdit,
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+    QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTextEdit,
     QVBoxLayout, QWidget, QScrollArea)
 
 from common import ROOT, certificate, choose_path, core_path, error, ident, overlap, secret, read_yaml, write_yaml
@@ -34,6 +37,136 @@ def button(text, action):
         b.setProperty("primary", True)
     b.clicked.connect(lambda _checked=False: action())
     return b
+
+
+def validate_filter_patterns(whitelist, blacklist):
+    if whitelist and blacklist:
+        raise ValueError("白名单和黑名单不能同时生效，请选择一种筛选模式。")
+    if not whitelist and not blacklist:
+        return
+    result=subprocess.run([core_path(),"validate-filters"],input=json.dumps({"whitelist":whitelist,"blacklist":blacklist},ensure_ascii=False),
+        capture_output=True,text=True,encoding="utf-8",timeout=15,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    if result.returncode:
+        try:message=json.loads(result.stdout.strip().splitlines()[-1]).get("message", "")
+        except (ValueError,IndexError):message=""
+        raise ValueError("筛选规则无效："+(message or result.stderr.strip() or "请检查通信核心版本。"))
+
+
+class FilterDialog(QDialog):
+    def __init__(self,parent,root,rules):
+        super().__init__(parent)
+        self.root=root;self.value=None
+        self.setWindowTitle("文件夹筛选规则");self.resize(850,650)
+        layout=QVBoxLayout(self)
+        root_label=QLabel("项目文件夹："+(root or "（尚未填写）"));root_label.setTextFormat(Qt.TextFormat.PlainText);root_label.setWordWrap(True);layout.addWidget(root_label)
+        info=QLabel("每个项目只能使用一种筛选模式。规则匹配相对项目文件夹的路径（使用 / 分隔）；匹配文件夹时包含其子项。未填写规则时同步全部内容。")
+        info.setWordWrap(True);layout.addWidget(info)
+        mode_row=QHBoxLayout();mode_row.addWidget(QLabel("筛选模式"))
+        self.mode=QComboBox();self.mode.addItem("无筛选：同步全部内容","all");self.mode.addItem("白名单：只同步匹配的内容","whitelist");self.mode.addItem("黑名单：排除匹配的内容","blacklist")
+        if rules.get("whitelist") and rules.get("blacklist"):
+            self.mode.addItem("旧配置冲突：请选择一种模式","conflict");current="conflict"
+        else:current="whitelist" if rules.get("whitelist") else "blacklist" if rules.get("blacklist") else "all"
+        self.mode.setCurrentIndex(self.mode.findData(current));mode_row.addWidget(self.mode,1);layout.addLayout(mode_row)
+        self.mode_hint=QLabel();self.mode_hint.setWordWrap(True);self.mode_hint.setObjectName("subtitle");layout.addWidget(self.mode_hint)
+        self.fields={};self.groups={}
+        for key,title in (("whitelist","白名单：只同步匹配的内容"),("blacklist","黑名单：排除匹配的内容")):
+            group=QGroupBox(title);box=QVBoxLayout(group)
+            editor=QPlainTextEdit();editor.setPlaceholderText("例如：^saves$  或  (?i)\\.d2s$")
+            editor.setPlainText("\n".join(rules.get(key,[])));box.addWidget(editor)
+            row=QHBoxLayout();row.addWidget(button("选择文件",lambda _=False,e=editor:self.browse(e,"file")))
+            row.addWidget(button("选择文件夹",lambda _=False,e=editor:self.browse(e,"directory")));row.addStretch();box.addLayout(row)
+            layout.addWidget(group);self.fields[key]=editor;self.groups[key]=group
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存规则")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self.validate);buttons.rejected.connect(self.reject);layout.addWidget(buttons)
+        self.mode.currentIndexChanged.connect(self.update_mode);self.update_mode()
+
+    def update_mode(self):
+        mode=self.mode.currentData()
+        for key,group in self.groups.items():group.setVisible(mode in (key,"conflict"))
+        if mode=="conflict":text="旧配置同时包含白名单和黑名单；请选择一种模式后保存，未选择的规则会在确认后清除。"
+        elif mode=="all":text="不使用筛选规则。保存时如有已填写的规则，会先请求确认。"
+        else:text="每行一条 Go 正则，也可以选择文件或文件夹生成精确规则。保存后仅保留当前模式的规则。"
+        self.mode_hint.setText(text)
+
+    def browse(self,editor,kind):
+        try:
+            root=os.path.abspath(self.root) if self.root else ""
+            if not root or not os.path.isdir(root):raise ValueError("请先在项目中填写存在的文件夹路径。")
+            if kind=="directory":selected=QFileDialog.getExistingDirectory(self,"选择项目文件夹内的文件夹",root)
+            else:selected=QFileDialog.getOpenFileName(self,"选择项目文件夹内的文件",root)[0]
+            if not selected:return
+            selected=os.path.abspath(selected)
+            if os.path.normcase(os.path.commonpath([root,selected]))!=os.path.normcase(root) or os.path.normcase(selected)==os.path.normcase(root):
+                raise ValueError("请选择项目文件夹内部的文件或子文件夹。")
+            rel=os.path.relpath(selected,root).replace(os.sep,"/")
+            special=set(r"\.+*?()|[]{}^$")
+            pattern="^"+"".join("\\"+c if c in special else c for c in rel)+"$"
+            editor.appendPlainText(pattern)
+        except Exception as exc:error(self,exc)
+
+    def validate(self):
+        try:
+            mode=self.mode.currentData()
+            if mode=="conflict":raise ValueError("请选择白名单、黑名单或无筛选模式。")
+            drafts={name:[line.strip() for line in editor.toPlainText().splitlines() if line.strip()] for name,editor in self.fields.items()}
+            discarded=["白名单" if name=="whitelist" else "黑名单" for name in drafts if name!=mode and drafts[name]]
+            rules={name:(drafts[name] if mode==name else []) for name in drafts}
+            validate_filter_patterns(rules["whitelist"],rules["blacklist"])
+            if discarded and QMessageBox.question(self,"切换筛选模式","保存后将清除"+"、".join(discarded)+"规则。确定继续？")!=QMessageBox.StandardButton.Yes:return
+            self.value=rules;self.accept()
+        except Exception as exc:error(self,exc)
+
+
+class FilterInfoDialog(QDialog):
+    def __init__(self,parent,item):
+        super().__init__(parent)
+        self.setWindowTitle("文件夹筛选规则");self.resize(700,440)
+        layout=QVBoxLayout(self)
+        white=item.get("whitelist") or [];black=item.get("blacklist") or []
+        mode="配置冲突，请在 server 选择一种模式" if white and black else "白名单模式" if white else "黑名单模式" if black else "无筛选"
+        hint=QLabel("当前："+mode+"。规则由 server 配置，client 仅可查看；上传和下载均使用相对项目文件夹的路径。")
+        hint.setWordWrap(True);layout.addWidget(hint)
+        for key,title in (("whitelist","白名单"),("blacklist","黑名单")):
+            if not (item.get(key) or (white and black)):continue
+            layout.addWidget(QLabel(title))
+            text=QPlainTextEdit();text.setReadOnly(True);text.setPlainText("\n".join(item.get(key) or []) or "（未配置）");layout.addWidget(text)
+        close=QDialogButtonBox(QDialogButtonBox.StandardButton.Close);close.rejected.connect(self.reject);layout.addWidget(close)
+
+
+class PathTable(QTableWidget):
+    """Show complete paths and scroll horizontally when they do not fit."""
+    def __init__(self):
+        super().__init__(0, 3)
+        self.setWordWrap(False)
+        self.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.horizontalHeader().setStretchLastSection(False)
+        self.horizontalHeader().sectionResized.connect(self._section_resized)
+        self.itemChanged.connect(self._item_changed)
+        self.model().rowsRemoved.connect(lambda *_: self.resize_path_column())
+
+    def _section_resized(self, section, _old, _new):
+        if section != 2:
+            self.resize_path_column()
+
+    def _item_changed(self, item):
+        if item.column() == 2:
+            if item.toolTip() != item.text():
+                item.setToolTip(item.text())
+            self.resize_path_column()
+
+    def resize_path_column(self):
+        available = self.viewport().width() - self.columnWidth(0) - self.columnWidth(1)
+        content = max(self.sizeHintForColumn(2), self.horizontalHeader().sectionSizeHint(2))
+        width = max(available, content)
+        if width > 0 and self.columnWidth(2) != width:
+            self.setColumnWidth(2, width)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.resize_path_column()
 
 
 def read_server_log(window):
@@ -82,10 +215,10 @@ class DomainDialog(QDialog):
         self.direction.addItem("单向：server → client", "download")
         self.direction.addItem("双向：同步和上传", "both")
         self.direction.setCurrentIndex(1 if self.value.get("direction") == "both" else 0)
-        self.table = QTableWidget(0, 3)
+        self.table = PathTable()
         self.table.setHorizontalHeaderLabels(["项目名称", "类型", "server 路径"])
-        self.table.horizontalHeader().setStretchLastSection(True)
         self.ids = []
+        self.rules = {}
         for item in self.value.get("items", []):
             self.add_row(item)
         form = QFormLayout()
@@ -96,20 +229,26 @@ class DomainDialog(QDialog):
         tools.addWidget(button("添加文件", lambda: self.add_row({"type": "file"})))
         tools.addWidget(button("添加文件夹", lambda: self.add_row({"type": "directory"})))
         tools.addWidget(button("选择路径", self.browse))
+        tools.addWidget(button("文件夹筛选规则", self.filters))
         tools.addWidget(button("删除项目", self.remove))
+        self.filter_summary=QLabel("选择文件夹项目后可配置筛选规则。")
+        self.filter_summary.setObjectName("subtitle");self.filter_summary.setWordWrap(True)
+        self.table.currentCellChanged.connect(lambda *_:self.refresh_filter_summary())
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.validate)
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addLayout(tools)
+        layout.addWidget(self.filter_summary)
         layout.addWidget(self.table)
         layout.addWidget(buttons)
 
     def add_row(self, item):
         row = self.table.rowCount()
         self.table.insertRow(row)
-        self.ids.append(item.get("id", ident()))
+        item_id=item.get("id", ident());self.ids.append(item_id)
+        self.rules[item_id]={key:list(item.get(key) or []) for key in ("whitelist","blacklist")}
         for col, text in enumerate((item.get("name", ""), item.get("type", "file"), item.get("path", ""))):
             cell = QTableWidgetItem(text)
             if col == 1:
@@ -120,7 +259,8 @@ class DomainDialog(QDialog):
         row = self.table.currentRow()
         if row >= 0:
             self.table.removeRow(row)
-            self.ids.pop(row)
+            self.rules.pop(self.ids.pop(row),None)
+            self.refresh_filter_summary()
 
     def browse(self):
         row = self.table.currentRow()
@@ -130,6 +270,31 @@ class DomainDialog(QDialog):
         path = choose_path(self, kind, self.table.item(row, 2).text())
         if path:
             self.table.item(row, 2).setText(os.path.normpath(path))
+
+    def filters(self):
+        row=self.table.currentRow()
+        if row<0:
+            error(self,"请先选择一个文件夹项目。");return
+        if self.table.item(row,1).text()!="directory":
+            error(self,"筛选规则仅适用于文件夹项目。");return
+        item_id=self.ids[row]
+        dialog=FilterDialog(self,self.table.item(row,2).text().strip(),self.rules[item_id])
+        if dialog.exec()==QDialog.DialogCode.Accepted:
+            self.rules[item_id]=dialog.value;self.refresh_filter_summary()
+
+    def refresh_filter_summary(self):
+        row=self.table.currentRow()
+        if row<0 or row>=len(self.ids):
+            self.filter_summary.setText("选择文件夹项目后可配置筛选规则。")
+        elif self.table.item(row,1).text()!="directory":
+            self.filter_summary.setText("筛选规则适用于文件夹项目。")
+        else:
+            rules=self.rules[self.ids[row]];white=len(rules["whitelist"]);black=len(rules["blacklist"])
+            if white and black:text="当前项目：旧配置同时包含白名单和黑名单，请选择一种模式。"
+            elif white:text=f"当前项目：白名单模式，{white} 条规则。"
+            elif black:text=f"当前项目：黑名单模式，{black} 条规则。"
+            else:text="当前项目：无筛选规则，同步全部内容。"
+            self.filter_summary.setText(text)
 
     def validate(self):
         try:
@@ -144,7 +309,13 @@ class DomainDialog(QDialog):
                 for existing in items:
                     if overlap(path, existing["path"]):
                         raise ValueError("同一域的项目路径不能重叠。")
-                items.append({"id": item_id, "name": name_i, "type": kind, "path": path})
+                item={"id": item_id, "name": name_i, "type": kind, "path": path}
+                rules=self.rules[item_id]
+                if kind!="directory" and any(rules.values()):raise ValueError("筛选规则仅适用于文件夹项目。")
+                validate_filter_patterns(rules["whitelist"],rules["blacklist"])
+                for key in ("whitelist","blacklist"):
+                    if rules[key]:item[key]=rules[key].copy()
+                items.append(item)
             self.value = {**self.value, "name": name, "enabled": self.enabled.isChecked(), "direction": self.direction.currentData(), "items": items}
             self.accept()
         except Exception as exc:
@@ -177,20 +348,80 @@ class ServerHome(QWidget):
         tools.addWidget(self.start_button)
         tools.addWidget(self.stop_button)
         tools.addWidget(button("添加域", self.add_domain))
+        tools.addWidget(button("立即检查域更新", self.scan_domains))
         tools.addStretch()
         layout.addLayout(tools)
-        update_tools=QHBoxLayout()
-        update_tools.addWidget(button("快速 配置 client 更新包", self.updates))
-        update_tools.addWidget(button("启用自动更新包", self.enable_auto_updates));update_tools.addStretch()
-        layout.addLayout(update_tools)
-        if window.settings.get("update_source","auto")=="manual":source_text="更新包：手动配置"
-        elif getattr(getattr(window,"auto_updates",None),"signature",None):source_text="更新包：自动检测 · 已配置"
-        else:source_text="更新包：自动检测 · 等待打包"
-        self.update_source_status=QLabel(source_text)
-        layout.addWidget(self.update_source_status)
+        scan_group=QGroupBox("域更新检查");scan_layout=QVBoxLayout(scan_group)
+        self.scan_group=scan_group
+        scan_layout.setContentsMargins(12,10,12,10);scan_layout.setSpacing(5)
+        self.scan_status=QLabel();self.scan_status.setObjectName("subtitle");self.scan_status.setWordWrap(True);self.scan_status.hide()
+        scan_layout.addWidget(self.scan_status)
+        self.scan_table=QTableWidget(0,3);self.scan_table.setObjectName("scanStatusTable")
+        self.scan_table.setHorizontalHeaderLabels(["域", "状态", "最近检查时间"])
+        self.scan_table.verticalHeader().hide();self.scan_table.setShowGrid(False)
+        self.scan_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.scan_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.scan_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.scan_table.setWordWrap(False);self.scan_table.setMinimumHeight(110);self.scan_table.setMaximumHeight(154)
+        header=self.scan_table.horizontalHeader()
+        header.setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1,QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2,QHeaderView.ResizeMode.ResizeToContents)
+        scan_layout.addWidget(self.scan_table);scan_layout.addStretch()
+        self.scan_rows=None
+        self.scan_timer=QTimer(self);self.scan_timer.timeout.connect(self.refresh_scan_status);self.scan_timer.start(2000)
+        self.refresh_scan_status()
+        update_group=QGroupBox("客户端更新包")
+        self.update_group=update_group
+        update_layout=QVBoxLayout(update_group)
+        self.update_source_status=QLabel();self.update_source_status.setObjectName("updateSourceStatus");self.update_source_status.setWordWrap(True)
+        self.update_source_detail=QLabel();self.update_source_detail.setObjectName("subtitle");self.update_source_detail.setWordWrap(True)
+        update_layout.addWidget(self.update_source_status);update_layout.addWidget(self.update_source_detail)
+        update_tools=QVBoxLayout();update_tools.setSpacing(6)
+        manual_button=button("快速 配置 client 更新包", self.updates)
+        manual_button.setToolTip("保存后切换为手动配置模式；可随时重新启用自动检测。")
+        self.auto_updates_button=button("启用自动更新包", self.enable_auto_updates)
+        update_tools.addWidget(manual_button,0,Qt.AlignmentFlag.AlignLeft);update_tools.addWidget(self.auto_updates_button,0,Qt.AlignmentFlag.AlignLeft)
+        update_layout.addLayout(update_tools);update_layout.addStretch()
+        overview=QHBoxLayout();overview.setSpacing(10)
+        overview.addWidget(scan_group,1);overview.addWidget(update_group,1);layout.addLayout(overview)
         heading=QLabel("客户端活动日志");heading.setObjectName("logHeading");layout.addWidget(heading)
-        layout.addWidget(self.log)
-        self.state()
+        layout.addWidget(self.log,1)
+        self.state();self.refresh_update_source_status()
+
+    def refresh_update_source_status(self):
+        auto_mode=self.window.settings.get("update_source","auto")=="auto"
+        self.auto_updates_button.setEnabled(not auto_mode)
+        self.auto_updates_button.setText("自动更新包已启用" if auto_mode else "启用自动更新包")
+        self.auto_updates_button.setProperty("primary",not auto_mode)
+        self.auto_updates_button.setToolTip("已在自动检测更新包。" if auto_mode else "切换为自动模式并立即检测更新包。")
+        self.auto_updates_button.style().unpolish(self.auto_updates_button);self.auto_updates_button.style().polish(self.auto_updates_button)
+        controller=getattr(self.window,"auto_updates",None)
+        if not auto_mode:
+            try:
+                configured=read_yaml(Path(self.window.settings["updates_file"]),{})
+                versions={name:str(configured[name]["version"]) for name in ("core","ui")}
+            except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError):
+                versions=None
+            if versions:
+                text="手动模式 · 已启用手动配置";color="#315ed6"
+                detail=f"通信核心 {versions['core']}  ·  界面 {versions['ui']}；点击“启用自动更新包”可恢复自动检测。"
+            else:
+                text="手动模式 · 等待配置更新包";color="#a66a11"
+                detail="未找到有效的手动配置，请配置更新包或切换为自动模式。"
+        elif controller and controller.status=="ready":
+            text="自动模式 · 更新包已生效";color="#12805e"
+            versions=controller.active_versions or {}
+            detail=f"通信核心 {versions.get('core','未知')}  ·  界面 {versions.get('ui','未知')}；每 2 秒自动检测打包结果。"
+        elif controller and controller.status=="error":
+            text="自动模式 · 更新包检测失败";color="#c43c4d"
+            detail=controller.detail+" 已保留原有配置（如有），将继续自动重试。"
+        else:
+            text="自动模式 · 等待更新包";color="#a66a11"
+            detail=(controller.detail if controller and controller.detail else "尚未找到自动更新清单，请先运行 scripts/package.ps1。")+" 已有配置不受影响。"
+        self.update_source_status.setText(text)
+        self.update_source_status.setStyleSheet(f"color: {color}; font-weight: 700;")
+        self.update_source_detail.setText(detail)
 
     def state(self, *_):
         running=self.proc.state() != QProcess.ProcessState.NotRunning
@@ -230,6 +461,50 @@ class ServerHome(QWidget):
     def stop(self):
         self.proc.kill()
 
+    def scan_domains(self):
+        if self.proc.state()==QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self,"域更新检查","请先启动服务。")
+            return
+        self.proc.write(b"scan_all\n")
+        self.scan_status.setText("已请求立即扫描。");self.scan_status.show()
+
+    def refresh_scan_status(self):
+        try:
+            states=read_yaml(self.window.root/"domain-scan-state.yaml",{}).get("domains",{})
+            rows=[]
+            for domain in self.window.domains.get("domains",[]):
+                if not domain.get("enabled",True): continue
+                state=states.get(domain["id"],{})
+                status=state.get("status","")
+                if status=="error": text,color,detail="检查失败","#c43c4d",state.get("error", "未知错误")
+                elif status in ("scanning","pending"): text,color,detail=("检查中" if status=="scanning" else "等待检查"),"#a66a11",""
+                elif state.get("scanned_at"): text,color,detail="已完成","#12805e",""
+                else: text,color,detail="尚未检查","#6f7e96",""
+                stamp=state.get("scanned_at")
+                full_stamp=""
+                if stamp:
+                    try:
+                        local_time=datetime.fromisoformat(str(stamp).replace("Z","+00:00")).astimezone()
+                        full_stamp=local_time.strftime("%Y-%m-%d %H:%M:%S")
+                        stamp=local_time.strftime("%m-%d %H:%M")
+                    except (ValueError,OverflowError): full_stamp=stamp=str(stamp)
+                rows.append((domain.get("name",domain["id"]),text,stamp or "—",color,detail,full_stamp))
+            self.scan_status.setText("" if rows else "暂无启用的域")
+            self.scan_status.setVisible(not rows)
+            if rows!=self.scan_rows:
+                old_scroll=self.scan_table.verticalScrollBar().value()
+                self.scan_table.setRowCount(len(rows))
+                for row,(name,status,stamp,color,detail,full_stamp) in enumerate(rows):
+                    for col,value in enumerate((name,status,stamp)):
+                        item=QTableWidgetItem(value);item.setToolTip(detail if col==1 and detail else full_stamp if col==2 and full_stamp else value)
+                        if col==1:item.setForeground(QColor(color))
+                        self.scan_table.setItem(row,col,item)
+                    self.scan_table.setRowHeight(row,30)
+                self.scan_table.verticalScrollBar().setValue(old_scroll)
+                self.scan_rows=rows
+        except Exception as exc:
+            self.scan_status.setText("域更新检查状态读取失败："+str(exc));self.scan_status.show()
+
     def add_domain(self):
         dialog = DomainDialog(self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
@@ -241,8 +516,12 @@ class ServerHome(QWidget):
         UpdateDialog(self.window).exec()
 
     def enable_auto_updates(self):
-        self.update_source_status.setText("更新包：自动检测 · 等待打包")
-        self.window.auto_updates.enable()
+        try:
+            self.window.auto_updates.enable()
+            self.refresh_update_source_status()
+        except Exception as exc:
+            self.refresh_update_source_status()
+            error(self,exc)
 
 
 class UpdateDialog(QDialog):
@@ -270,7 +549,7 @@ class UpdateDialog(QDialog):
             self.fields[kind] = (version, path)
             row = QHBoxLayout(); row.addWidget(path); row.addWidget(button("选择", lambda _=False, p=path: self.browse(p)))
             form.addRow(label + "版本", version); form.addRow(label + "文件", row)
-        layout=QVBoxLayout(self);layout.addWidget(QLabel("已优先填写本机最近打包的版本和文件，可手动调整后保存。\n如版本为空，请先运行 scripts/package.ps1。"));layout.addLayout(form)
+        layout=QVBoxLayout(self);layout.addWidget(QLabel("已优先填写本机最近打包的版本和文件，可手动调整。\n保存后将切换到手动模式；如版本为空，请先运行 scripts/package.ps1。"));layout.addLayout(form)
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.save);buttons.rejected.connect(self.reject);layout.addWidget(buttons)
 
@@ -290,7 +569,7 @@ class UpdateDialog(QDialog):
                     for block in iter(lambda:f.read(1024*1024),b""):h.update(block)
                 data[kind]={"version":ver,"path":str(p.resolve()),"size":p.stat().st_size,"sha256":h.hexdigest(),"notes":notes_for(ver)}
             write_yaml(self.path,data);self.window.settings["update_source"]="manual";self.window.save_settings()
-            if hasattr(self.window.home,"update_source_status"):self.window.home.update_source_status.setText("更新包：手动配置")
+            if hasattr(self.window.home,"refresh_update_source_status"):self.window.home.refresh_update_source_status()
             self.accept()
         except Exception as exc: error(self,exc)
 
@@ -302,9 +581,8 @@ class ServerDomain(QWidget):
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("<h2>" + domain["name"].replace("<", "&lt;") + "</h2>"))
         layout.addWidget(QLabel("方向：" + ("双向" if domain["direction"] == "both" else "server → client") + ("" if domain["enabled"] else "（已禁用）")))
-        table = QTableWidget(0, 3)
+        table = PathTable();self.table=table
         table.setHorizontalHeaderLabels(["名称", "类型", "server 路径"])
-        table.horizontalHeader().setStretchLastSection(True)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         for item in domain["items"]:
             row = table.rowCount(); table.insertRow(row)
@@ -313,13 +591,25 @@ class ServerDomain(QWidget):
         layout.addWidget(table)
         row = QHBoxLayout()
         row.addWidget(button("编辑域", self.edit))
+        row.addWidget(button("查看筛选规则", self.view_filters))
         row.addWidget(button("删除域配置", self.delete))
         layout.addLayout(row)
+
+    def view_filters(self):
+        row=self.table.currentRow()
+        if row<0:
+            error(self,"请先选择一个文件夹项目。");return
+        item=self.domain["items"][row]
+        if item.get("type")!="directory":
+            error(self,"筛选规则仅适用于文件夹项目。");return
+        FilterInfoDialog(self,item).exec()
 
     def edit(self):
         dialog = DomainDialog(self, self.domain)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             index = self.window.domains["domains"].index(self.domain)
+            if self.domain.get("group_id"):
+                dialog.value["group_id"] = self.domain["group_id"]
             self.window.domains["domains"][index] = dialog.value
             self.window.save_domains(); self.window.rebuild(index + 2)
 
@@ -336,6 +626,7 @@ class ServerSettings(QWidget):
         s = window.settings
         self.listen = QLineEdit(s.get("listen", "127.0.0.1"))
         self.port = QSpinBox(); self.port.setRange(1, 65535); self.port.setValue(s.get("port", 8085))
+        self.scan_interval=QSpinBox();self.scan_interval.setRange(1,1440);self.scan_interval.setSuffix(" 分钟");self.scan_interval.setValue(s.get("scan_interval_minutes",30))
         self.secret = QLineEdit(s.get("secret", "")); self.secret.setEchoMode(QLineEdit.EchoMode.Password)
         self.fp = QLineEdit(); self.fp.setReadOnly(True)
         existing=window.root / "server.crt"
@@ -364,6 +655,7 @@ class ServerSettings(QWidget):
 
         basic=QGroupBox("服务与身份验证");form=QFormLayout(basic)
         form.addRow("监听地址", self.listen); form.addRow("监听端口", self.port);form.addRow("共享密钥", self.secret)
+        form.addRow("域更新检查间隔", self.scan_interval)
         tools = QHBoxLayout(); tools.addWidget(button("生成共享密钥", lambda: self.secret.setText(secret()))); tools.addWidget(button("显示／隐藏密钥", lambda: self.toggle(self.secret))); tools.addWidget(button("复制密钥", lambda: QApplication.clipboard().setText(self.secret.text())))
         form.addRow("", tools)
         form.addRow("server 证书指纹", self.fp); form.addRow("", button("生成／复制证书指纹", self.cert))
@@ -417,7 +709,7 @@ class ServerSettings(QWidget):
                 address=("["+host+"]" if ":" in host else host)+":"+str(self.bridge_server_port.value())
                 self.bridge_address.setText(address)
             autostart=mode if mode in ("ssh","bridge") and self.autostart.isChecked() else "manual"
-            self.window.settings.update(listen=self.listen.text().strip(), port=self.port.value(), secret=self.secret.text(), ssh_alias=self.ssh_alias.text().strip(), cloud_address=self.cloud_address.text().strip(), cloud_port=self.cloud_port.value(), bridge_server_port=self.bridge_server_port.value(), bridge_path=self.bridge_path.text().strip(), bridge_secret=self.bridge_secret.text(), bridge_fingerprint=self.bridge_fp.text().strip(), bridge_address=address, connection_mode=mode, tunnel_autostart=autostart, domains_file=str(self.window.domains_path), cert_file=str(self.window.root / "server.crt"), key_file=str(self.window.root / "server.key"))
+            self.window.settings.update(listen=self.listen.text().strip(), port=self.port.value(), scan_interval_minutes=self.scan_interval.value(), secret=self.secret.text(), ssh_alias=self.ssh_alias.text().strip(), cloud_address=self.cloud_address.text().strip(), cloud_port=self.cloud_port.value(), bridge_server_port=self.bridge_server_port.value(), bridge_path=self.bridge_path.text().strip(), bridge_secret=self.bridge_secret.text(), bridge_fingerprint=self.bridge_fp.text().strip(), bridge_address=address, connection_mode=mode, tunnel_autostart=autostart, domains_file=str(self.window.domains_path), cert_file=str(self.window.root / "server.crt"), key_file=str(self.window.root / "server.key"))
             self.window.save_settings()
             if mode!="ssh" and hasattr(self.window,"ssh_timer"):self.window.ssh_timer.stop();self.window.ssh_process.kill()
             if mode!="bridge" and hasattr(self.window,"bridge_process"):self.window.bridge_process.kill()

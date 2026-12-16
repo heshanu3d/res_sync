@@ -22,6 +22,7 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QApplication
 from common import read_yaml
 from main import Window
+from navigation import ROLE
 from server_ui import DomainDialog
 base = Path(os.environ["LOCALAPPDATA"])
 core = Path(os.environ["RES_SYNC_CORE"])
@@ -64,18 +65,27 @@ try:
  assert cache["groups"] == groups
  assert {d["id"]: d.get("group_id") for d in cache["domains"]} == {"b":"g2", "a":"g1", "plain":None, "missing":"absent"}
  assert all("path" not in item for d in cache["domains"] for item in d["items"])
- names = [window.tabs.item(i).text().strip() for i in range(window.tabs.count())]
- assert names == ["主界面", "设置", "分组一", "甲", "分组二", "乙", "未知分组", "丢失分组", "未分组", "未分类", "关于"], names
- for group_row in (2,4,6,8):
-  assert not window.tabs.item(group_row).flags() & Qt.ItemFlag.ItemIsSelectable
- for row, domain_id in ((3,"a"),(5,"b"),(7,"missing"),(9,"plain")):
-  window.tabs.setCurrentRow(row)
+ nodes = {}
+ for i in range(window.tabs.topLevelItemCount()):
+  item = window.tabs.topLevelItem(i)
+  kind, key, _ = item.data(0, ROLE)
+  nodes[(kind, key)] = item
+  for j in range(item.childCount()):
+   child = item.child(j)
+   child_kind, child_key, _ = child.data(0, ROLE)
+   nodes[(child_kind, child_key)] = child
+ assert nodes[("domain", "a")].parent() is nodes[("group", "g1")]
+ assert nodes[("domain", "b")].parent() is nodes[("group", "g2")]
+ assert nodes[("domain", "plain")].parent() is None
+ assert nodes[("domain", "missing")].parent() is None
+ for domain_id in ("a", "b", "missing", "plain"):
+  window.tabs.setCurrentItem(nodes[("domain", domain_id)])
   assert window.pages.currentWidget().domain["id"] == domain_id
- window.tabs.setCurrentRow(1)
+ window.rebuild(1)
  assert window.pages.currentWidget() is window.settings_page
  window.domains = {"domains":[domain("old", "旧服务端")]}
  window.rebuild()
- assert [window.tabs.item(i).text() for i in range(window.tabs.count())] == ["主界面", "设置", "旧服务端", "关于"]
+ assert any(window.tabs.topLevelItem(i).data(0, ROLE)[:2] == ("domain", "old") for i in range(window.tabs.topLevelItemCount()))
  dialog = DomainDialog(None, domain("edit", "编辑", "g1"))
  dialog.validate()
  assert dialog.value["group_id"] == "g1"

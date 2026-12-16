@@ -17,6 +17,12 @@ CORE = ROOT / "build" / ("ressync-core.exe" if os.name == "nt" else "ressync-cor
 
 @unittest.skipUnless(CORE.exists(), "build the communication core first")
 class CLITest(unittest.TestCase):
+    def test_validate_filters_rejects_simultaneous_modes(self):
+        payload=json.dumps({"whitelist":["^saves$"],"blacklist":[r"\.tmp$"]})
+        result=subprocess.run([str(CORE),"validate-filters"],input=payload,capture_output=True,text=True,encoding="utf-8",timeout=15)
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn("不能同时生效",json.loads(result.stdout)["message"])
+
     def test_download_and_upload(self):
         with tempfile.TemporaryDirectory(prefix="ressync-e2e-") as tmp:
             root=Path(tmp);server=root/"source";client=root/"destination";server.mkdir();client.mkdir()
@@ -34,7 +40,7 @@ class CLITest(unittest.TestCase):
             write(updates,{"core":{"version":"2.0.0","path":str(package),"size":package.stat().st_size,"sha256":package_hash}})
             sc=root/"server.yaml";write(sc,{"listen":"127.0.0.1","port":port,"secret":"example-secret","domains_file":str(domains),"cert_file":str(cert),"key_file":str(key),"updates_file":str(updates)})
             cc=root/"client.yaml";write(cc,{"address":f"127.0.0.1:{port}","secret":"example-secret","fingerprint":pin,"mappings":{"domain":{"item":str(client)}}})
-            proc=subprocess.Popen([str(CORE),"server","--config",str(sc)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            proc=subprocess.Popen([str(CORE),"server","--config",str(sc)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
             try:
                 for _ in range(50):
                     try:
@@ -45,6 +51,15 @@ class CLITest(unittest.TestCase):
                     result=subprocess.run([str(CORE),*args],capture_output=True,text=True,encoding="utf-8",timeout=30)
                     self.assertEqual(result.returncode,0,result.stdout+result.stderr)
                     return result.stdout
+                def ready(predicate):
+                    deadline=time.monotonic()+10
+                    while time.monotonic()<deadline:
+                        domain=json.loads(run("domains","--config",str(cc)))["domains"][0]
+                        if predicate(domain): return domain
+                        time.sleep(.1)
+                    self.fail("scan state not reached: "+repr(domain))
+                first=ready(lambda d:d.get("scan_status")=="ready" and d.get("revision"))
+                self.assertTrue(first.get("updated_at") and first.get("scanned_at"))
                 manifest=json.loads(run("domains","--config",str(cc)))
                 self.assertEqual(manifest["groups"], [{"id":"group", "name":"游戏"}])
                 self.assertEqual(manifest["domains"][0]["group_id"], "group")
@@ -65,17 +80,27 @@ class CLITest(unittest.TestCase):
                 failed=subprocess.run([str(CORE),"download-update","--config",str(cc),"--component","core","--output",str(failed_package),"--expected-sha256","0"*64],capture_output=True,text=True,encoding="utf-8",timeout=30)
                 self.assertNotEqual(failed.returncode,0)
                 self.assertFalse(failed_package.exists())
-                run("sync","--config",str(cc),"--domain","domain","--direction","download")
+                events=[json.loads(line) for line in run("sync","--config",str(cc),"--domain","domain","--direction","download").splitlines()]
+                done=next(e for e in events if e["phase"]=="done")
+                self.assertEqual(done["start_revision"],first["revision"])
                 self.assertEqual((client/"save.dat").read_bytes(),b"server-content")
                 self.assertEqual((client/"extra.dat").read_bytes(),b"keep")
                 (client/"save.dat").write_bytes(b"new-client-save")
-                run("sync","--config",str(cc),"--domain","domain","--direction","upload")
+                events=[json.loads(line) for line in run("sync","--config",str(cc),"--domain","domain","--direction","upload").splitlines()]
+                done=next(e for e in events if e["phase"]=="done");token=done["upload_token"]
+                uploaded=ready(lambda d:d.get("scan_status")=="ready" and d.get("upload_token")==token)
+                self.assertNotEqual(uploaded["revision"],first["revision"])
+                self.assertEqual(uploaded["upload_revision"],uploaded["revision"])
                 self.assertEqual((server/"save.dat").read_bytes(),b"new-client-save")
+                (server/"save.dat").write_bytes(b"server-later-edit")
+                proc.stdin.write(b"scan_all\n");proc.stdin.flush()
+                later=ready(lambda d:d.get("scan_status")=="ready" and d.get("revision")!=uploaded["revision"])
+                self.assertEqual(later["upload_revision"],uploaded["revision"])
                 bad=root/"bad-client.yaml";write(bad,{"address":f"127.0.0.1:{port}","secret":"example-secret","fingerprint":pin,"mappings":{"domain":{"item":str(root/"missing")}}})
                 failed=subprocess.run([str(CORE),"sync","--config",str(bad),"--domain","domain","--direction","upload"],capture_output=True,text=True,encoding="utf-8",timeout=30)
                 self.assertNotEqual(failed.returncode,0)
             finally:
-                proc.terminate();proc.wait(timeout=10)
+                proc.terminate();proc.wait(timeout=10);proc.stdin.close()
             logs=proc.stdout.read().decode("utf-8","replace")
             proc.stdout.close()
             events=[json.loads(line.removeprefix("RESSYNC_EVENT ")) for line in logs.splitlines() if line.startswith("RESSYNC_EVENT ")]

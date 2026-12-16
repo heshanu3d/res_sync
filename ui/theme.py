@@ -10,8 +10,13 @@ QWidget { color: #18243b; font-family: 'Microsoft YaHei UI', 'Segoe UI'; font-si
 #nav::item { color: #cbd5e5; border-radius: 9px; padding: 13px 16px; margin: 3px 0; }
 #nav::item:hover { background: #203354; color: #ffffff; }
 #nav::item:selected { background: #335de7; color: #ffffff; font-weight: 600; }
+#nav QScrollBar:horizontal { background: #1b2d49; height: 8px; margin: 0; }
+#nav QScrollBar::handle:horizontal { background: #7187a9; border-radius: 4px; min-width: 25px; }
+#nav QScrollBar::add-line:horizontal, #nav QScrollBar::sub-line:horizontal { width: 0; }
 #navCaption { color: #879bb9; font-size: 9pt; padding: 8px 5px; }
 #workspace { background: #f4f6fb; }
+#workspaceSplitter::handle { background: #293d5c; }
+#workspaceSplitter::handle:hover { background: #718bb0; }
 #settingsContent { background: #f4f6fb; }
 QLabel { background: transparent; }
 QLabel#subtitle { color: #6f7e96; }
@@ -23,8 +28,8 @@ QPushButton:pressed { background: #e5edff; }
 QPushButton:disabled { color: #a3afc0; background: #ffffff; border-color: #e2e6ed; }
 QPushButton[primary="true"] { background: #345fe7; color: white; border-color: #345fe7; font-weight: 600; }
 QPushButton[primary="true"]:hover { background: #244dcc; border-color: #244dcc; }
-QLineEdit, QSpinBox, QComboBox, QTextEdit, QTableWidget { background: #ffffff; border: 1px solid #dbe3ef; border-radius: 8px; padding: 7px; selection-background-color: #dce7ff; selection-color: #14284a; }
-QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QTextEdit:focus { border: 1px solid #5f81e9; }
+QLineEdit, QSpinBox, QComboBox, QTextEdit, QPlainTextEdit, QTableWidget { background: #ffffff; border: 1px solid #dbe3ef; border-radius: 8px; padding: 7px; selection-background-color: #dce7ff; selection-color: #14284a; }
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QTextEdit:focus, QPlainTextEdit:focus { border: 1px solid #5f81e9; }
 QComboBox { min-height: 20px; padding-right: 26px; }
 QComboBox::drop-down { border: 0; width: 22px; }
 QComboBox QAbstractItemView { background: #ffffff; selection-background-color: #e8efff; color: #18243b; border: 1px solid #dbe3ef; }

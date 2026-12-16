@@ -7,10 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/heshanu3d/res_sync/internal/bridge"
 	"github.com/heshanu3d/res_sync/internal/client"
 	"github.com/heshanu3d/res_sync/internal/config"
+	"github.com/heshanu3d/res_sync/internal/model"
 	"github.com/heshanu3d/res_sync/internal/security"
 	"github.com/heshanu3d/res_sync/internal/server"
 )
@@ -39,6 +41,18 @@ func run() error {
 		return err
 	}
 	switch action {
+	case "validate-filters":
+		var item model.Item
+		if err := json.NewDecoder(os.Stdin).Decode(&item); err != nil {
+			return fmt.Errorf("invalid filter data: %w", err)
+		}
+		if err := model.ValidateFilterMode(item.Whitelist, item.Blacklist); err != nil {
+			return err
+		}
+		if _, _, err := model.CompilePatterns(item.Whitelist, item.Blacklist); err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]bool{"valid": true})
 	case "cert":
 		if err := security.EnsureCertificate(*cert, *key); err != nil {
 			return err
@@ -53,6 +67,7 @@ func run() error {
 		if err := config.Read(*path, &cfg); err != nil {
 			return err
 		}
+		cfg.ConfigPath = *path
 		return server.Run(cfg)
 	case "bridge-connect":
 		var cfg config.Server
@@ -72,6 +87,11 @@ func run() error {
 		if action == "domains" {
 			ctx, cancel := client.WithTimeout()
 			defer cancel()
+			for id, token := range cfg.PendingUploads {
+				retryCtx, retryCancel := context.WithTimeout(ctx, 3*time.Second)
+				_ = c.RequestScan(retryCtx, id, token)
+				retryCancel()
+			}
 			ds, err := c.Domains(ctx)
 			if err != nil {
 				return err
